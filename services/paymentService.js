@@ -1701,6 +1701,84 @@ function checkoutRazorpayNewSwarSadhana(reqBody) {
     }
   });
 }
+async function markSwaraSadhanaCheckedAndRemind(obj) {
+  await paymentRepo.webinnerUpdateById(obj._id, { isPaymentCheck: true });
+  await helper.completeSwaraSadhanaEmail(obj);
+}
+
+async function markSwaraSadhanaPaidAndNotify(obj) {
+  await paymentRepo.webinnerUpdateById(obj._id, {
+    paymentStatus: "paid",
+    isPaymentCheck: true,
+    refferalCode: "swarayoga@prashantji",
+  });
+  await helper.sendSwaraSadhnaEmail(
+    {
+      name: obj.name,
+      webinar: obj.webinar,
+      email: obj.email,
+      password: obj.password,
+    },
+    obj.email,
+  );
+}
+
+async function processSwaraSadhanaStripe(obj) {
+  if (!obj.paymentId) {
+    return markSwaraSadhanaCheckedAndRemind(obj);
+  }
+  const session = await stripe.checkout.sessions.retrieve(obj.paymentId);
+  if (session.payment_status == "paid") {
+    return markSwaraSadhanaPaidAndNotify(obj);
+  }
+  return markSwaraSadhanaCheckedAndRemind(obj);
+}
+
+async function processSwaraSadhanaPayPal(obj) {
+  if (!obj.paymentId) {
+    return markSwaraSadhanaCheckedAndRemind(obj);
+  }
+  const reqBody = {
+    payDbId: obj._id,
+    paypalOrderId: obj.paymentId,
+    isPaymentCheck: true,
+  };
+  const order = await getPayPalOrder(obj.paymentId);
+  if (order.status === "APPROVED") {
+    const capturedOrder = await captureSwaraSadhanaPayPalOrder(
+      obj.paymentId,
+      obj._id,
+    );
+    return completePayPalSwaraSadhanaPayment(capturedOrder, reqBody, null);
+  }
+  if (order.status === "COMPLETED") {
+    return completePayPalSwaraSadhanaPayment(order, reqBody, null);
+  }
+  return markSwaraSadhanaCheckedAndRemind(obj);
+}
+
+async function processSwaraSadhanaRazorpay(obj) {
+  if (!obj.paymentId) {
+    return markSwaraSadhanaCheckedAndRemind(obj);
+  }
+  const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+  if (!payments.items || payments.items.length === 0) {
+    return markSwaraSadhanaCheckedAndRemind(obj);
+  }
+  const payment =
+    payments.items.find((p) => p.status === "captured") || payments.items[0];
+  if (payment.status !== "captured") {
+    return markSwaraSadhanaCheckedAndRemind(obj);
+  }
+  const generatedSignature = crypto
+    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+    .update(obj.paymentId + "|" + payment.id)
+    .digest("hex");
+  if (generatedSignature === payment.signature || !payment.signature) {
+    return markSwaraSadhanaPaidAndNotify(obj);
+  }
+}
+
 function updateSwaraSadhanaPaymentStatusForcefully() {
   return new Promise(async (resolve, reject) => {
     try {
@@ -1713,64 +1791,19 @@ function updateSwaraSadhanaPaymentStatusForcefully() {
           fiveMinutesAhead.toISOString(),
         );
       for (const obj of paymentData) {
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
+        try {
+          if (obj.paymentType == "stripe") {
+            await processSwaraSadhanaStripe(obj);
+          } else if (obj.paymentType == "paypal") {
+            await processSwaraSadhanaPayPal(obj);
+          } else if (obj.paymentType == "razorpay" || !obj.paymentType) {
+            await processSwaraSadhanaRazorpay(obj);
+          }
+        } catch (err) {
+          console.error(
+            `Error in updateSwaraSadhanaPaymentStatusForcefully (${obj.paymentType || "razorpay"}):`,
+            err,
           );
-          if (session.payment_status == "paid") {
-            await paymentRepo.webinnerUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            await helper.sendSwaraSadhnaEmail(
-              {
-                name: obj.name,
-                webinar: obj.webinar,
-                email: obj.email,
-                password: obj.password,
-              },
-              obj.email,
-            );
-          } else {
-            await paymentRepo.webinnerUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeSwaraSadhanaEmail(obj);
-          }
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items[0];
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                await paymentRepo.webinnerUpdateById(obj._id, {
-                  paymentStatus: "paid",
-                  isPaymentCheck: true,
-                });
-                await helper.sendSwaraSadhnaEmail(
-                  {
-                    name: obj.name,
-                    webinar: obj.webinar,
-                    email: obj.email,
-                    password: obj.password,
-                  },
-                  obj.email,
-                );
-              }
-            }
-          } else {
-            await paymentRepo.webinnerUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeSwaraSadhanaEmail(obj);
-          }
         }
       }
       resolve(1);
@@ -5042,24 +5075,40 @@ function checkoutPaypalForSwaraSadhana(reqBody) {
   });
 }
 
+async function captureSwaraSadhanaPayPalOrder(orderId, payDbId) {
+  return callPayPal(
+    "post",
+    `/v2/checkout/orders/${orderId}/capture`,
+    {},
+    `swara-capture-${payDbId}-${orderId}`,
+  );
+}
+
 async function completePayPalSwaraSadhanaPayment(order, reqBody, req) {
   const capture = getPayPalCapture(order);
   if (!capture || capture.status !== "COMPLETED") {
     throw new Error("PayPal payment was not completed");
   }
 
-  const pay = await paymentRepo.webinnerUpdateById(reqBody.payDbId, {
+  const updateData = {
     paymentStatus: "paid",
     paymentId: capture.id,
     refferalCode: "swarayoga@prashantji",
-  });
+  };
+  if (reqBody.isPaymentCheck !== undefined) {
+    updateData.isPaymentCheck = reqBody.isPaymentCheck;
+  }
+
+  const pay = await paymentRepo.webinnerUpdateById(reqBody.payDbId, updateData);
 
   const timeSlots = require("../models/TimeSlots");
-  const dbTimeSlot = await timeSlots.findOne({ _id: pay.timeSlot });
+  const dbTimeSlot = pay.timeSlot
+    ? await timeSlots.findOne({ _id: pay.timeSlot })
+    : null;
   if (dbTimeSlot) {
-    const { startTime, timeBefore } = helper.getTimeBefore(
-      dbTimeSlot.slotDuration,
-    );
+    const { startTime, timeBefore } = dbTimeSlot.slotDuration
+      ? helper.getTimeBefore(dbTimeSlot.slotDuration)
+      : { startTime: "", timeBefore: "" };
     const filePath = path.join(
       __dirname,
       "/../controller/emailTemplate/swarayoga.html",
@@ -5071,7 +5120,9 @@ async function completePayPalSwaraSadhanaPayment(order, reqBody, req) {
         name: pay.name,
         webinar: pay.webinar,
         whatsappGroupLink: dbTimeSlot.whatsAppGroupLink,
-        webinarDate: dbTimeSlot.webinarDate.toDateString(),
+        webinarDate: dbTimeSlot.webinarDate
+          ? dbTimeSlot.webinarDate.toDateString()
+          : "",
         zoomLink: dbTimeSlot.zoomLink,
         slotDuration: startTime,
         slotStartTenMinBefore: timeBefore,
@@ -5090,9 +5141,20 @@ async function completePayPalSwaraSadhanaPayment(order, reqBody, req) {
         if (err) console.error("Error sending Swara Sadhana PayPal email:", err);
       });
     }
+  } else {
+    await helper.sendSwaraSadhnaEmail(
+      {
+        name: pay.name,
+        webinar: pay.webinar,
+        email: pay.email,
+        password: pay.password,
+      },
+      pay.email,
+    );
   }
 
   const clientData = req ? extractClientData(req) : {};
+  const payPlain = pay?.toObject ? pay.toObject() : pay;
   if (paymentTrackingService && paymentTrackingService.trackSwaraSadhanaPurchase) {
     paymentTrackingService.trackSwaraSadhanaPurchase(
       {
@@ -5100,7 +5162,7 @@ async function completePayPalSwaraSadhanaPayment(order, reqBody, req) {
         ...clientData,
       },
       {
-        ...pay,
+        ...payPlain,
         currency: "USD",
         amount: Number(capture.amount?.value || 0),
       },
@@ -5169,11 +5231,9 @@ function getPaypalPaymentResultSwaraSadhana(reqBody, req = null) {
         });
       }
 
-      const capturedOrder = await callPayPal(
-        "post",
-        `/v2/checkout/orders/${paypalOrderId}/capture`,
-        {},
-        `swara-capture-${payDbId}-${paypalOrderId}`,
+      const capturedOrder = await captureSwaraSadhanaPayPalOrder(
+        paypalOrderId,
+        payDbId,
       );
       const returnData = await completePayPalSwaraSadhanaPayment(
         capturedOrder,

@@ -322,6 +322,7 @@ function updateSwaraSadhanaPaymentStatusForcefully(startDate, endDate) {
           },
           paymentStatus: { $ne: "paid" },
           isPaymentCheck: false,
+          isDeleted: { $ne: true },
         })
         .lean();
       return resolve(data);
