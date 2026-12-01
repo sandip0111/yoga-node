@@ -2855,7 +2855,7 @@ module.exports = {
     try {
       const emailSubject =
         req.body.emailSubject?.trim() ||
-        "Who Is the Real Father of Yoga?";
+        "Make Sadhana Part of Your Everyday Life – Join Us Online!";
       const limit = parseInt(req.body.limit) || 0;
 
       const subscriberRepo = require("../repositories/subscriberRepository");
