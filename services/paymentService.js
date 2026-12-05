@@ -2561,6 +2561,80 @@ function createPranicPurificationIIStudent(user, password) {
     }
   });
 }
+async function capturePranicPurificationPayPalOrder(orderId, payDbId) {
+  return callPayPal(
+    "post",
+    `/v2/checkout/orders/${orderId}/capture`,
+    {},
+    `pranic-capture-${payDbId}-${orderId}`,
+  );
+}
+
+async function finalizePranicPurificationPayPalOrder(order, obj, password) {
+  const capture = getPayPalCapture(order);
+  if (capture && capture.status === "PENDING") {
+    return;
+  }
+  const latestPayment =
+    await paymentRepo.getPranicPurificationPaymentDetailsById(obj._id);
+  if (!latestPayment) {
+    return;
+  }
+  if (latestPayment.paymentStatus !== "paid") {
+    await completePayPalPranicPurificationPayment(
+      order,
+      {
+        payDbId: obj._id,
+        paypalOrderId: obj.paymentId,
+        password,
+      },
+      null,
+    );
+  }
+  await paymentRepo.pranicPurificationUpdateById(obj._id, {
+    isPaymentCheck: true,
+  });
+}
+
+async function processPranicPurificationPayPal(obj, password) {
+  try {
+    if (!obj.paymentId) {
+      await paymentRepo.pranicPurificationUpdateById(obj._id, {
+        isPaymentCheck: true,
+      });
+      await helper.completePranicPurificationEmail(obj);
+      return;
+    }
+
+    const latestPayment =
+      await paymentRepo.getPranicPurificationPaymentDetailsById(obj._id);
+    if (!latestPayment || latestPayment.paymentStatus === "paid") {
+      return;
+    }
+
+    const order = await getPayPalOrder(obj.paymentId);
+    if (order.status === "APPROVED") {
+      const capturedOrder = await capturePranicPurificationPayPalOrder(
+        obj.paymentId,
+        obj._id,
+      );
+      await finalizePranicPurificationPayPalOrder(capturedOrder, obj, password);
+    } else if (order.status === "COMPLETED") {
+      await finalizePranicPurificationPayPalOrder(order, obj, password);
+    } else {
+      await paymentRepo.pranicPurificationUpdateById(obj._id, {
+        isPaymentCheck: true,
+      });
+      await helper.completePranicPurificationEmail(obj);
+    }
+  } catch (err) {
+    console.error(
+      "Error in updatePranicPurificationStatusForcefully PayPal:",
+      err,
+    );
+  }
+}
+
 function updatePranicPurificationStatusForcefully() {
   return new Promise(async (resolve, reject) => {
     try {
@@ -2607,6 +2681,8 @@ function updatePranicPurificationStatusForcefully() {
             });
             await helper.completePranicPurificationEmail(obj);
           }
+        } else if (obj.paymentType == "paypal") {
+          await processPranicPurificationPayPal(obj, password);
         } else {
           const payments = await razorpay.orders.fetchPayments(obj.paymentId);
           if (payments.items && payments.items.length > 0) {
@@ -5622,11 +5698,9 @@ function getPaypalPaymentResultPranicPurification(reqBody, req = null) {
         });
       }
 
-      const capturedOrder = await callPayPal(
-        "post",
-        `/v2/checkout/orders/${paypalOrderId}/capture`,
-        {},
-        `pranic-capture-${payDbId}-${paypalOrderId}`,
+      const capturedOrder = await capturePranicPurificationPayPalOrder(
+        paypalOrderId,
+        payDbId,
       );
       const returnData = await completePayPalPranicPurificationPayment(
         capturedOrder,
