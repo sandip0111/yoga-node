@@ -2195,6 +2195,26 @@ function updateOnlineSadhanaPaymentStatusForcefully() {
             });
             await helper.completeOnlineSadhanaEmail(obj);
           }
+        } else if (obj.paymentType == "paypal") {
+          await processPayPalCronPayment(obj, {
+            logLabel: "updateOnlineSadhanaPaymentStatusForcefully",
+            getById: (id) => paymentRepo.getOneFromLiveCourse(id),
+            markChecked: (id) =>
+              paymentRepo.liveCourseUpdateById(id, { isPaymentCheck: true }),
+            captureOrder: (orderId, payDbId) =>
+              capturePayPalOrder(orderId, payDbId),
+            completePayment: (order, record) =>
+              completePayPalLiveClassesPayment(
+                order,
+                {
+                  payDbId: record._id,
+                  paypalOrderId: record.paymentId,
+                  password: helper.genratePass(6),
+                },
+                null,
+              ),
+            sendReminder: (record) => helper.completeOnlineSadhanaEmail(record),
+          });
         } else {
           const payments = await razorpay.orders.fetchPayments(obj.paymentId);
           if (payments.items && payments.items.length > 0) {
@@ -2426,6 +2446,42 @@ function updatePranaArambhPaymentStatusForcefully() {
             //   updatedCourses
             // );
           }
+        } else if (obj.paymentBy == "Paypal") {
+          await processPayPalCronPayment(obj, {
+            logLabel: "updatePranaArambhPaymentStatusForcefully",
+            getById: (id) => paymentRepo.getPranaArambhPaymentDetailsById(id),
+            markChecked: (id) =>
+              paymentRepo.updatePranaArambhPaymentUserData(id, {
+                isPaymentCheck: true,
+              }),
+            captureOrder: (orderId, payDbId) =>
+              captureOrderByRequestId(
+                orderId,
+                `prana-arambha-capture-${payDbId}-${orderId}`,
+              ),
+            completePayment: (order, record) =>
+              completePayPalPranaArambhaPayment(
+                order,
+                {
+                  payDbId: record._id,
+                  paypalOrderId: record.paymentId,
+                },
+                null,
+              ),
+            sendReminder: async () => {
+              if (!studentData) {
+                return;
+              }
+              if (
+                studentData.paymentCourseId ==
+                constants.COURSE.FOUNDATION_SPIRITUALITY
+              ) {
+                await helper.completefOSEmail(studentData);
+              } else {
+                await helper.completePranaArambhEmail(studentData);
+              }
+            },
+          });
         } else {
           const payments = await razorpay.orders.fetchPayments(obj.paymentId);
           if (payments.items && payments.items.length > 0) {
@@ -2561,77 +2617,59 @@ function createPranicPurificationIIStudent(user, password) {
     }
   });
 }
-async function capturePranicPurificationPayPalOrder(orderId, payDbId) {
+async function captureOrderByRequestId(orderId, requestId) {
   return callPayPal(
     "post",
     `/v2/checkout/orders/${orderId}/capture`,
     {},
-    `pranic-capture-${payDbId}-${orderId}`,
+    requestId,
   );
 }
 
-async function finalizePranicPurificationPayPalOrder(order, obj, password) {
+async function finalizePayPalCronOrder(order, obj, options) {
   const capture = getPayPalCapture(order);
   if (capture && capture.status === "PENDING") {
     return;
   }
-  const latestPayment =
-    await paymentRepo.getPranicPurificationPaymentDetailsById(obj._id);
+  const latestPayment = await options.getById(obj._id);
   if (!latestPayment) {
     return;
   }
   if (latestPayment.paymentStatus !== "paid") {
-    await completePayPalPranicPurificationPayment(
-      order,
-      {
-        payDbId: obj._id,
-        paypalOrderId: obj.paymentId,
-        password,
-      },
-      null,
-    );
+    await options.completePayment(order, obj);
   }
-  await paymentRepo.pranicPurificationUpdateById(obj._id, {
-    isPaymentCheck: true,
-  });
+  await options.markChecked(obj._id);
 }
 
-async function processPranicPurificationPayPal(obj, password) {
+async function processPayPalCronPayment(obj, options) {
   try {
     if (!obj.paymentId) {
-      await paymentRepo.pranicPurificationUpdateById(obj._id, {
-        isPaymentCheck: true,
-      });
-      await helper.completePranicPurificationEmail(obj);
+      await options.markChecked(obj._id);
+      if (options.sendReminder) {
+        await options.sendReminder(obj);
+      }
       return;
     }
 
-    const latestPayment =
-      await paymentRepo.getPranicPurificationPaymentDetailsById(obj._id);
+    const latestPayment = await options.getById(obj._id);
     if (!latestPayment || latestPayment.paymentStatus === "paid") {
       return;
     }
 
     const order = await getPayPalOrder(obj.paymentId);
     if (order.status === "APPROVED") {
-      const capturedOrder = await capturePranicPurificationPayPalOrder(
-        obj.paymentId,
-        obj._id,
-      );
-      await finalizePranicPurificationPayPalOrder(capturedOrder, obj, password);
+      const capturedOrder = await options.captureOrder(obj.paymentId, obj._id);
+      await finalizePayPalCronOrder(capturedOrder, obj, options);
     } else if (order.status === "COMPLETED") {
-      await finalizePranicPurificationPayPalOrder(order, obj, password);
+      await finalizePayPalCronOrder(order, obj, options);
     } else {
-      await paymentRepo.pranicPurificationUpdateById(obj._id, {
-        isPaymentCheck: true,
-      });
-      await helper.completePranicPurificationEmail(obj);
+      await options.markChecked(obj._id);
+      if (options.sendReminder) {
+        await options.sendReminder(obj);
+      }
     }
   } catch (err) {
-    console.error(
-      "Error in updatePranicPurificationStatusForcefully PayPal:",
-      err,
-    );
+    console.error(`Error in ${options.logLabel} PayPal:`, err);
   }
 }
 
@@ -2682,7 +2720,32 @@ function updatePranicPurificationStatusForcefully() {
             await helper.completePranicPurificationEmail(obj);
           }
         } else if (obj.paymentType == "paypal") {
-          await processPranicPurificationPayPal(obj, password);
+          await processPayPalCronPayment(obj, {
+            logLabel: "updatePranicPurificationStatusForcefully",
+            getById: (id) =>
+              paymentRepo.getPranicPurificationPaymentDetailsById(id),
+            markChecked: (id) =>
+              paymentRepo.pranicPurificationUpdateById(id, {
+                isPaymentCheck: true,
+              }),
+            captureOrder: (orderId, payDbId) =>
+              captureOrderByRequestId(
+                orderId,
+                `pranic-capture-${payDbId}-${orderId}`,
+              ),
+            completePayment: (order, record) =>
+              completePayPalPranicPurificationPayment(
+                order,
+                {
+                  payDbId: record._id,
+                  paypalOrderId: record.paymentId,
+                  password,
+                },
+                null,
+              ),
+            sendReminder: (record) =>
+              helper.completePranicPurificationEmail(record),
+          });
         } else {
           const payments = await razorpay.orders.fetchPayments(obj.paymentId);
           if (payments.items && payments.items.length > 0) {
@@ -2780,6 +2843,33 @@ function updatePranicPurificationIIStatusForcefully() {
             });
             await helper.completePranicPurificationIIEmail(obj);
           }
+        } else if (obj.paymentType == "paypal") {
+          await processPayPalCronPayment(obj, {
+            logLabel: "updatePranicPurificationIIStatusForcefully",
+            getById: (id) =>
+              paymentRepo.getPranicPurificationIIPaymentDetailsById(id),
+            markChecked: (id) =>
+              paymentRepo.pranicPurificationIIUpdateById(id, {
+                isPaymentCheck: true,
+              }),
+            captureOrder: (orderId, payDbId) =>
+              captureOrderByRequestId(
+                orderId,
+                `pranic-II-capture-${payDbId}-${orderId}`,
+              ),
+            completePayment: (order, record) =>
+              completePayPalPranicPurificationIIPayment(
+                order,
+                {
+                  payDbId: record._id,
+                  paypalOrderId: record.paymentId,
+                  password,
+                },
+                null,
+              ),
+            sendReminder: (record) =>
+              helper.completePranicPurificationIIEmail(record),
+          });
         } else {
           const payments = await razorpay.orders.fetchPayments(obj.paymentId);
           if (payments.items && payments.items.length > 0) {
@@ -4449,6 +4539,25 @@ function updateRetreatStatusForcefully() {
             });
             await helper.completeRetreatPaymentEmail(obj);
           }
+        } else if (obj.paymentType == "paypal") {
+          await processPayPalCronPayment(obj, {
+            logLabel: "updateRetreatStatusForcefully",
+            getById: (id) => paymentRepo.getRetreatPaymentDetailsById(id),
+            markChecked: (id) =>
+              paymentRepo.retreatUpdateById(id, { isPaymentCheck: true }),
+            captureOrder: (orderId, payDbId) =>
+              capturePayPalOrder(orderId, payDbId),
+            completePayment: (order, record) =>
+              completePayPalRetreatPayment(
+                order,
+                {
+                  payDbId: record._id,
+                  paypalOrderId: record.paymentId,
+                },
+                null,
+              ),
+            sendReminder: (record) => helper.completeRetreatPaymentEmail(record),
+          });
         } else {
           const payments = await razorpay.orders.fetchPayments(obj.paymentId);
           if (payments.items && payments.items.length > 0) {
@@ -4827,10 +4936,8 @@ function getPaypalPaymentResultPg(reqBody, req = null) {
         });
       }
 
-      const capturedOrder = await callPayPal(
-        "post",
-        `/v2/checkout/orders/${paypalOrderId}/capture`,
-        {},
+      const capturedOrder = await captureOrderByRequestId(
+        paypalOrderId,
         `pg-capture-${payDbId}-${paypalOrderId}`,
       );
       const returnData = await completePayPalPgPayment(capturedOrder, reqBody, req);
@@ -5018,10 +5125,8 @@ function getPaypalPaymentResultPranaArambha(reqBody, req = null) {
         });
       }
 
-      const capturedOrder = await callPayPal(
-        "post",
-        `/v2/checkout/orders/${paypalOrderId}/capture`,
-        {},
+      const capturedOrder = await captureOrderByRequestId(
+        paypalOrderId,
         `prana-arambha-capture-${payDbId}-${paypalOrderId}`,
       );
       const returnData = await completePayPalPranaArambhaPayment(capturedOrder, reqBody, req);
@@ -5059,6 +5164,28 @@ function updatePgStatusForcefully() {
             });
             await helper.completePgPaymentEmail(obj);
           }
+        } else if (obj.paymentType == "paypal") {
+          await processPayPalCronPayment(obj, {
+            logLabel: "updatePgStatusForcefully",
+            getById: (id) => paymentRepo.getPgPaymentDetailsById(id),
+            markChecked: (id) =>
+              paymentRepo.pgUpdateById(id, { isPaymentCheck: true }),
+            captureOrder: (orderId, payDbId) =>
+              captureOrderByRequestId(
+                orderId,
+                `pg-capture-${payDbId}-${orderId}`,
+              ),
+            completePayment: (order, record) =>
+              completePayPalPgPayment(
+                order,
+                {
+                  payDbId: record._id,
+                  paypalOrderId: record.paymentId,
+                },
+                null,
+              ),
+            sendReminder: (record) => helper.completePgPaymentEmail(record),
+          });
         } else {
           const payments = await razorpay.orders.fetchPayments(obj.paymentId);
           if (payments.items && payments.items.length > 0) {
@@ -5504,10 +5631,8 @@ function getPaypalPaymentResultPranayamaCertification(reqBody, req = null) {
         });
       }
 
-      const capturedOrder = await callPayPal(
-        "post",
-        `/v2/checkout/orders/${paypalOrderId}/capture`,
-        {},
+      const capturedOrder = await captureOrderByRequestId(
+        paypalOrderId,
         `pranayama-cert-capture-${payDbId}-${paypalOrderId}`,
       );
       const returnData = await completePayPalPranayamaCertificationPayment(
@@ -5516,6 +5641,54 @@ function getPaypalPaymentResultPranayamaCertification(reqBody, req = null) {
         req,
       );
       return resolve(returnData);
+    } catch (error) {
+      return reject(error);
+    }
+  });
+}
+
+function updatePranayamaCertificationStatusForcefully() {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const now = new Date();
+      const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
+      const tenMinutesAhead = new Date(now.getTime() - 10 * 60 * 1000);
+      const paymentData =
+        await paymentRepo.updatePranayamaCertificationStatusForcefully(
+          tenMinutesAhead.toISOString(),
+          fiveMinutesAhead.toISOString(),
+        );
+      for (const obj of paymentData) {
+        if (obj.paymentType == "paypal") {
+          const password = helper.genratePass(6);
+          await processPayPalCronPayment(obj, {
+            logLabel: "updatePranayamaCertificationStatusForcefully",
+            getById: (id) =>
+              paymentRepo.getPranayamaCertificationPaymentDetailsById(id),
+            markChecked: (id) =>
+              paymentRepo.updatePranayamaCertificationPayment(
+                { isPaymentCheck: true },
+                id,
+              ),
+            captureOrder: (orderId, payDbId) =>
+              captureOrderByRequestId(
+                orderId,
+                `pranayama-cert-capture-${payDbId}-${orderId}`,
+              ),
+            completePayment: (order, record) =>
+              completePayPalPranayamaCertificationPayment(
+                order,
+                {
+                  payDbId: record._id,
+                  paypalOrderId: record.paymentId,
+                  password,
+                },
+                null,
+              ),
+          });
+        }
+      }
+      resolve(1);
     } catch (error) {
       return reject(error);
     }
@@ -5698,9 +5871,9 @@ function getPaypalPaymentResultPranicPurification(reqBody, req = null) {
         });
       }
 
-      const capturedOrder = await capturePranicPurificationPayPalOrder(
+      const capturedOrder = await captureOrderByRequestId(
         paypalOrderId,
-        payDbId,
+        `pranic-capture-${payDbId}-${paypalOrderId}`,
       );
       const returnData = await completePayPalPranicPurificationPayment(
         capturedOrder,
@@ -5892,10 +6065,8 @@ function getPaypalPaymentResultPranicPurificationII(reqBody, req = null) {
         });
       }
 
-      const capturedOrder = await callPayPal(
-        "post",
-        `/v2/checkout/orders/${paypalOrderId}/capture`,
-        {},
+      const capturedOrder = await captureOrderByRequestId(
+        paypalOrderId,
         `pranic-II-capture-${payDbId}-${paypalOrderId}`,
       );
       const returnData = await completePayPalPranicPurificationIIPayment(
@@ -5967,6 +6138,7 @@ module.exports = {
   getStripePaymentResultPranayamaCertification,
   checkoutPaypalForPranayamaCertification,
   getPaypalPaymentResultPranayamaCertification,
+  updatePranayamaCertificationStatusForcefully,
   savePranaArambhOnPranayamaCertification,
   checkoutRazorpayRetreat,
   getRazorPaymentResultRetreat,

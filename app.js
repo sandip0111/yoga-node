@@ -54,6 +54,7 @@ cron.schedule("*/1 * * * *", async function () {
   // paymentService.updateRetreatStatusForcefully();
   // paymentService.updatePgStatusForcefully();
   // paymentService.updateMysoreStatusForcefully();
+  // paymentService.updatePranayamaCertificationStatusForcefully();
 });
 cron.schedule("0 * * * *", async function () {
   // emailSchedulerService.startScheduler();

@@ -609,6 +609,26 @@ function getPranayamaCertificationPaymentDetailsById(id) {
     }
   });
 }
+function updatePranayamaCertificationStatusForcefully(startDate, endDate) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const data = await pranayamaCertificationModel
+        .find({
+          created: {
+            $gte: startDate,
+            $lte: endDate,
+          },
+          paymentType: "paypal",
+          paymentStatus: { $ne: "paid" },
+          isPaymentCheck: false,
+        })
+        .lean();
+      return resolve(data);
+    } catch (error) {
+      return reject(error);
+    }
+  });
+}
 function createRetreatData(userData) {
   return new Promise(async (resolve, reject) => {
     try {
@@ -929,6 +949,7 @@ module.exports = {
   updatePranayamaCertificationData,
   updatePranayamaCertificationPayment,
   getPranayamaCertificationPaymentDetailsById,
+  updatePranayamaCertificationStatusForcefully,
   createRetreatData,
   retreatUpdateById,
   updateRetreatePaymentStatusData,
