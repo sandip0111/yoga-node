@@ -785,22 +785,43 @@ function disableCouponCode(reqBody) {
     }
   });
 }
+/**
+ * Build the 200 TTC payment document payload; remaining-balance checkouts
+ * (`reqBody.id`) inherit the original booking's batch `month`, while new
+ * checkouts omit `month` when unspecified so the schema default applies.
+ */
+async function build200TTCUserData(reqBody, paymentType, currency, price) {
+  let month = reqBody.month;
+  if (reqBody.id && mongoose.Types.ObjectId.isValid(reqBody.id)) {
+    const existingPayment = await paymentRepo.getPaymentDetailsById(reqBody.id);
+    if (existingPayment?.month) {
+      month = existingPayment.month;
+    }
+  }
+  return {
+    name: reqBody.name,
+    email: reqBody.email,
+    phoneNumber: reqBody.phoneNumber,
+    package: reqBody.package,
+    room: reqBody.room,
+    dueAmount: reqBody.id ? 0 : reqBody.dueAmount,
+    currency,
+    price,
+    courseStartDate: reqBody.courseStartDate,
+    courseTimeDuration: reqBody.courseTimeDuration,
+    paymentType,
+    ...(month && { month }),
+  };
+}
 function checkoutRazorpayFor200TTC(reqBody) {
   return new Promise(async (resolve, reject) => {
     try {
-      let userData = {
-        name: reqBody.name,
-        email: reqBody.email,
-        phoneNumber: reqBody.phoneNumber,
-        package: reqBody.package,
-        room: reqBody.room,
-        dueAmount: reqBody.id ? 0 : reqBody.dueAmount,
-        currency: reqBody.currency,
-        price: reqBody.price,
-        courseStartDate: reqBody.courseStartDate,
-        courseTimeDuration: reqBody.courseTimeDuration,
-        paymentType: "razorpay",
-      };
+      const userData = await build200TTCUserData(
+        reqBody,
+        "razorpay",
+        reqBody.currency,
+        reqBody.price,
+      );
       let pay = await paymentRepo.create200TTCData(userData);
       const amountInSubunits = reqBody.price * 100;
       const options = {
@@ -862,19 +883,12 @@ function getRazorPaymentResult200TTC(reqBody, req = null) {
 function checkoutStripeFor200TTC(reqBody) {
   return new Promise(async (resolve, reject) => {
     try {
-      let userData = {
-        name: reqBody.name,
-        email: reqBody.email,
-        phoneNumber: reqBody.phoneNumber,
-        package: reqBody.package,
-        room: reqBody.room,
-        dueAmount: reqBody.id ? 0 : reqBody.dueAmount,
-        currency: reqBody.currency,
-        price: reqBody.price,
-        courseStartDate: reqBody.courseStartDate,
-        courseTimeDuration: reqBody.courseTimeDuration,
-        paymentType: "stripe",
-      };
+      const userData = await build200TTCUserData(
+        reqBody,
+        "stripe",
+        reqBody.currency,
+        reqBody.price,
+      );
       let pay = await paymentRepo.create200TTCData(userData);
       const session = await stripe.checkout.sessions.create({
         payment_method_types: ["card"],
@@ -911,19 +925,12 @@ function checkoutPaypalFor200TTC(reqBody) {
     try {
       const currency = PAYPAL_CURRENCY;
       const amount = formatPayPalAmount(reqBody.price);
-      let userData = {
-        name: reqBody.name,
-        email: reqBody.email,
-        phoneNumber: reqBody.phoneNumber,
-        package: reqBody.package,
-        room: reqBody.room,
-        dueAmount: reqBody.id ? 0 : reqBody.dueAmount,
-        currency: currency,
-        price: amount,
-        courseStartDate: reqBody.courseStartDate,
-        courseTimeDuration: reqBody.courseTimeDuration,
-        paymentType: "paypal",
-      };
+      const userData = await build200TTCUserData(
+        reqBody,
+        "paypal",
+        currency,
+        amount,
+      );
       let pay = await paymentRepo.create200TTCData(userData);
 
       const requestId = reqBody.id
