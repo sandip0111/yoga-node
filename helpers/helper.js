@@ -308,12 +308,13 @@ let sendFreeWebinarConfirmationEmail = async function (data) {
       },
       mailTo: data.email,
       contentPath: constants.EMAIL_TEMPLATE.FREE_WEBINAR_CONFIRMATION,
-      subject: "You're Registered! Welcome to our Free Webinar 🙏",
+      subject:
+        "You're Registered! Join the Breath of Yogis – WhatsApp Group & Zoom Link",
     };
     await sendMail.createContent(mailData);
   } catch (error) {
     console.error(
-      `❌ Failed to send webinar confirmation email to ${email}`,
+      `❌ Failed to send webinar confirmation email to ${data.email}`,
       error,
     );
   }

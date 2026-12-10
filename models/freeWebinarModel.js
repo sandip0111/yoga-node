@@ -22,7 +22,7 @@ const freeWebinarSchema = new mongoose.Schema({
   },
   month: {
     type: String,
-    default: () => "September, 2026",
+    default: () => "December, 2026",
   },
   isDeleted: {
     type: Boolean,

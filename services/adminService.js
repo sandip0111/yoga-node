@@ -230,7 +230,8 @@ function createFreeWebinarCustomer(reqBody) {
       const savedUser = {
         name: reqBody.name,
         email: reqBody.email,
-        subject: "You're Registered! Welcome to our Free Webinar 🙏",
+        subject:
+          "You're Registered! Join the Breath of Yogis – WhatsApp Group & Zoom Link",
       };
       await helper.sendFreeWebinarConfirmationEmail(savedUser);
       return resolve({
