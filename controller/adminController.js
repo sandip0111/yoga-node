@@ -2904,9 +2904,9 @@ module.exports = {
   sendMailToFreeWebinarForcefully: async function (req, res) {
     try {
       const emailSubject =
-        req.body.emailSubject?.trim() ||
-        "Replay! “Into the roots of yoga”";
-      const limit = parseInt(req.body.limit) || 500;
+        req.body?.emailSubject?.trim() ||
+        "You breathe every day. But does every breath become Prana?";
+      const limit = parseInt(req.body?.limit) || 0;
 
       const courseRepo = require("../repositories/courseRepository");
       const customers = await courseRepo.getFilteredFreeWebinarCustomers(
