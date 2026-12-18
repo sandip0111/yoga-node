@@ -909,7 +909,184 @@ function updateMysoreStatusForcefully(startDate, endDate) {
     }
   });
 }
+//#region PayPal reconciliation
+// Where each course keeps its PayPal payment records. Prana Arambha lives in the
+// shared `payments` collection, uses `paymentBy: "Paypal"` and identifies the
+// buyer by studentId; every other course uses `paymentType: "paypal"` + email.
+const PAYPAL_RECONCILE_SOURCES = {
+  twoHundredTTC: {
+    model: twoHundredHourTTCModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  liveClasses: {
+    model: liveCoursesCustomerModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  swaraSadhana: {
+    model: webinerUserModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  pranaArambha: {
+    model: paymentModel,
+    filter: { paymentBy: "Paypal" },
+    buyerField: "studentId",
+  },
+  pranicPurification: {
+    model: pranicPurificationUsers,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  pranicPurificationII: {
+    model: pranicPurificationUsersIIModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  pranayamaCertification: {
+    model: pranayamaCertificationModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  rishikesh: {
+    model: rishikeshStudentModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  bali: {
+    model: baliStudentModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  mysoreTTC: {
+    model: mysoreTTCStudentModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  retreat: {
+    model: retreatStudentModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+  personalGuidance: {
+    model: personalGuidanceStudentModel,
+    filter: { paymentType: "paypal" },
+    buyerField: "email",
+  },
+};
+
+function getPayPalReconcileSourceKeys() {
+  return Object.keys(PAYPAL_RECONCILE_SOURCES);
+}
+
+// Unpaid PayPal records with an order id, created inside [startDate, endDate].
+// Deliberately ignores isPaymentCheck: the per-course crons set it after a
+// single early look, which is exactly how paid orders got stuck as pending.
+async function getUnpaidPayPalPayments(sourceKey, startDate, endDate) {
+  const source = PAYPAL_RECONCILE_SOURCES[sourceKey];
+  if (!source) {
+    throw new Error(`Unknown PayPal reconcile source: ${sourceKey}`);
+  }
+  return source.model
+    .find({
+      ...source.filter,
+      isDeleted: { $ne: true },
+      paymentStatus: { $ne: "paid" },
+      paymentId: { $exists: true, $nin: [null, ""] },
+      created: { $gte: startDate, $lte: endDate },
+    })
+    .sort({ created: 1 })
+    .lean();
+}
+
+// True when the same buyer already has a paid record for this course created
+// after `record` - i.e. they retried and paid on a different order.
+async function hasNewerPaidPayment(sourceKey, record) {
+  const source = PAYPAL_RECONCILE_SOURCES[sourceKey];
+  const buyer = record?.[source?.buyerField];
+  if (!source || !buyer || !record.created) {
+    return false;
+  }
+  const match = await source.model.exists({
+    _id: { $ne: record._id },
+    [source.buyerField]: buyer,
+    paymentStatus: "paid",
+    created: { $gt: record.created },
+  });
+  return !!match;
+}
+//#endregion
+
+//#region Stripe / Razorpay reconciliation
+// How each course marks its Stripe and Razorpay records. These mirror the
+// branches of the per-course crons: Stripe = paymentType "stripe"; Razorpay =
+// anything that is not stripe/paypal/admin (the crons' `else` branch, which
+// also covers records with no paymentType). Prana Arambha uses paymentBy
+// "Stripe" / "Razor". Bali takes no Razorpay payments (its cron has no branch).
+const GATEWAY_RECONCILE_FILTERS = {
+  stripe: {
+    default: { paymentType: "stripe" },
+    pranaArambha: { paymentBy: "Stripe" },
+  },
+  razorpay: {
+    default: { paymentType: { $nin: ["stripe", "paypal", "admin"] } },
+    pranaArambha: { paymentBy: { $nin: ["Stripe", "Paypal"] } },
+    bali: null,
+  },
+};
+
+// Pending Stripe/Razorpay records whose gateway id starts with idPrefix
+// (Stripe "cs_live_"/"cs_test_" session, Razorpay "order_"), created inside
+// [startDate, endDate]. Only "pending": several crons treat any other status
+// as "send a reminder", and a "failed" record was decided on purpose.
+async function getPendingGatewayPayments(
+  sourceKey,
+  gateway,
+  idPrefix,
+  startDate,
+  endDate,
+) {
+  const source = PAYPAL_RECONCILE_SOURCES[sourceKey];
+  const gatewayFilters = GATEWAY_RECONCILE_FILTERS[gateway];
+  if (!source || !gatewayFilters) {
+    throw new Error(`Unknown reconcile source/gateway: ${sourceKey}/${gateway}`);
+  }
+  const filter =
+    sourceKey in gatewayFilters
+      ? gatewayFilters[sourceKey]
+      : gatewayFilters.default;
+  if (!filter) {
+    return [];
+  }
+  return source.model
+    .find({
+      ...filter,
+      isDeleted: { $ne: true },
+      paymentStatus: "pending",
+      paymentId: { $regex: `^${idPrefix}` },
+      created: { $gte: startDate, $lte: endDate },
+    })
+    .sort({ created: 1 })
+    .lean();
+}
+
+async function getReconcilePaymentStatus(sourceKey, id) {
+  const source = PAYPAL_RECONCILE_SOURCES[sourceKey];
+  if (!source) {
+    return null;
+  }
+  const doc = await source.model.findById(id).select("paymentStatus").lean();
+  return doc ? doc.paymentStatus : null;
+}
+//#endregion
+
 module.exports = {
+  getPayPalReconcileSourceKeys,
+  getUnpaidPayPalPayments,
+  hasNewerPaidPayment,
+  getPendingGatewayPayments,
+  getReconcilePaymentStatus,
   createPranicUserData,
   updatePranicUserData,
   createCouponCodeData,

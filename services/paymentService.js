@@ -82,9 +82,24 @@ function formatPayPalAmount(amount) {
   return numericAmount.toFixed(2);
 }
 
+// PayPal access tokens are valid for several hours; reuse one instead of
+// requesting a new token for every API call (crons make many calls).
+let cachedPayPalToken = null;
+let cachedPayPalTokenExpiresAt = 0;
+let cachedPayPalTokenBaseUrl = "";
+
 async function getPayPalAccessToken() {
   if (!process.env.PAYPAL_CLIENT_ID || !process.env.PAYPAL_CLIENT_SECRET) {
     throw new Error("PayPal credentials are not configured");
+  }
+
+  const baseUrl = getPayPalBaseUrl();
+  if (
+    cachedPayPalToken &&
+    cachedPayPalTokenBaseUrl === baseUrl &&
+    Date.now() < cachedPayPalTokenExpiresAt
+  ) {
+    return cachedPayPalToken;
   }
 
   const response = await axios.post(
@@ -100,22 +115,43 @@ async function getPayPalAccessToken() {
       },
     },
   );
-  return response.data.access_token;
+  const expiresInSeconds = Number(response.data.expires_in) || 0;
+  cachedPayPalToken = response.data.access_token;
+  cachedPayPalTokenBaseUrl = baseUrl;
+  // Refresh 5 minutes before PayPal's expiry to avoid using a stale token.
+  cachedPayPalTokenExpiresAt =
+    Date.now() + Math.max(expiresInSeconds - 300, 0) * 1000;
+  return cachedPayPalToken;
 }
 
 async function callPayPal(method, resourcePath, data, requestId) {
-  const accessToken = await getPayPalAccessToken();
-  const response = await axios({
-    method,
-    url: `${getPayPalBaseUrl()}${resourcePath}`,
-    data,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-      ...(requestId ? { "PayPal-Request-Id": requestId } : {}),
-    },
-  });
-  return response.data;
+  const send = async () => {
+    const accessToken = await getPayPalAccessToken();
+    return axios({
+      method,
+      url: `${getPayPalBaseUrl()}${resourcePath}`,
+      data,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+        ...(requestId ? { "PayPal-Request-Id": requestId } : {}),
+      },
+    });
+  };
+
+  try {
+    const response = await send();
+    return response.data;
+  } catch (error) {
+    // A revoked/expired cached token: drop it and retry once with a fresh one.
+    if (error.response?.status === 401 && cachedPayPalToken) {
+      cachedPayPalToken = null;
+      cachedPayPalTokenExpiresAt = 0;
+      const response = await send();
+      return response.data;
+    }
+    throw error;
+  }
 }
 
 function getPayPalApproveUrl(order) {
@@ -1527,144 +1563,172 @@ function updatePaymentId200ttc(reqBody) {
     }
   });
 }
-function updatePaymentStatusForcefully() {
+function updatePaymentStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 10 * 60 * 1000);
-      const paymentData = await paymentRepo.updatePaymentStatusForcefully(
-        tenMinutesAhead.toISOString(),
-        fiveMinutesAhead.toISOString(),
-      );
-      for (const obj of paymentData) {
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updatePaymentStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
           );
-          if (
-            session.payment_status == "paid" &&
-            obj.paymentStatus == "pending"
-          ) {
-            await paymentRepo.update200ttcPayment(
-              { paymentStatus: "paid", isPaymentCheck: true },
-              obj._id,
-            );
-            const reqBody = {
-              password: helper.genratePass(6),
-              installment: "2nd",
-            };
-            await savePranaArambhOn200TTC(obj, reqBody);
-            await helper.send200TTCInstalmentEmail(obj, reqBody);
-            // Track purchase event with Meta Conversions API
-            paymentTrackingService.track200TTCPurchase(
-              {
-                paymentId: session.payment_intent,
-                clientIp: "",
-                userAgent: "",
-                fbc: "",
-                fbp: "",
-              },
-              {
-                email: obj.email,
-                phoneNumber: obj.phoneNumber,
-                name: obj.name,
-                price: obj.price,
-                currency: obj.currency,
-              },
-            );
-          } else {
-            await paymentRepo.update200ttcPayment(
-              { isPaymentCheck: true },
-              obj._id,
-            );
-            await helper.complete200TTCEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          const reqBody = {
-            payDbId: obj._id,
-            paypalOrderId: obj.paymentId,
-            password: helper.genratePass(6),
-            installment: "2nd",
-            dueAmnt: 0,
-          };
-          const order = await getPayPalOrder(obj.paymentId);
-          if (order.status === "APPROVED") {
-            const capturedOrder = await capturePayPalOrder(
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
               obj.paymentId,
-              obj._id,
             );
-            await completePayPal200TTCPayment(capturedOrder, reqBody, null);
-            await paymentRepo.update200ttcPayment(
-              { isPaymentCheck: true },
-              obj._id,
-            );
-          } else if (order.status === "COMPLETED") {
-            await completePayPal200TTCPayment(order, reqBody, null);
-            await paymentRepo.update200ttcPayment(
-              { isPaymentCheck: true },
-              obj._id,
-            );
-          } else {
-            await paymentRepo.update200ttcPayment(
-              { isPaymentCheck: true },
-              obj._id,
-            );
-            await helper.complete200TTCEmail(obj);
-          }
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (
-            payments.items &&
-            payments.items.length > 0 &&
-            obj.paymentStatus == "pending"
-          ) {
-            const payment = payments.items[0];
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
+            if (
+              session.payment_status == "paid" &&
+              obj.paymentStatus == "pending"
+            ) {
+              await paymentRepo.update200ttcPayment(
+                { paymentStatus: "paid", isPaymentCheck: true },
+                obj._id,
+              );
+              const reqBody = {
+                password: helper.genratePass(6),
+                installment: "2nd",
+              };
+              await savePranaArambhOn200TTC(obj, reqBody);
+              await helper.send200TTCInstalmentEmail(obj, reqBody);
+              // Track purchase event with Meta Conversions API
+              paymentTrackingService.track200TTCPurchase(
+                {
+                  paymentId: session.payment_intent,
+                  clientIp: "",
+                  userAgent: "",
+                  fbc: "",
+                  fbp: "",
+                },
+                {
+                  email: obj.email,
+                  phoneNumber: obj.phoneNumber,
+                  name: obj.name,
+                  price: obj.price,
+                  currency: obj.currency,
+                },
+              );
+            } else {
+              await paymentRepo.update200ttcPayment(
+                { isPaymentCheck: true },
+                obj._id,
+              );
+              await helper.complete200TTCEmail(obj);
+            }
+          } else if (obj.paymentType == "paypal") {
+            // Per-record try/catch: one failing PayPal call must not abort the
+            // loop and leave every later record in this window unchecked.
+            try {
+              if (!obj.paymentId) {
                 await paymentRepo.update200ttcPayment(
-                  { paymentStatus: "paid", isPaymentCheck: true },
+                  { isPaymentCheck: true },
                   obj._id,
                 );
-                const reqBody = {
-                  password: helper.genratePass(6),
-                  installment: "2nd",
-                };
-                await savePranaArambhOn200TTC(obj, reqBody);
-                await helper.send200TTCInstalmentEmail(obj, reqBody);
-                // Track purchase event with Meta Conversions API
-                paymentTrackingService.track200TTCPurchase(
-                  {
-                    paymentId: payment.id,
-                    clientIp: "",
-                    userAgent: "",
-                    fbc: "",
-                    fbp: "",
-                  },
-                  {
-                    email: obj.email,
-                    phoneNumber: obj.phoneNumber,
-                    name: obj.name,
-                    price: obj.price,
-                    currency: obj.currency,
-                  },
-                );
+                await helper.complete200TTCEmail(obj);
+                continue;
               }
+              const reqBody = {
+                payDbId: obj._id,
+                paypalOrderId: obj.paymentId,
+                // Keep the record's real installment/balance instead of forcing
+                // "2nd"/0, which wiped the due amount of 1st-installment payers.
+                ...build200TTCPayPalReconcileBody(obj),
+              };
+              const order = await getPayPalOrder(obj.paymentId);
+              if (order.status === "APPROVED") {
+                const capturedOrder = await capturePayPalOrder(
+                  obj.paymentId,
+                  obj._id,
+                );
+                await completePayPal200TTCPayment(capturedOrder, reqBody, null);
+                await paymentRepo.update200ttcPayment(
+                  { isPaymentCheck: true },
+                  obj._id,
+                );
+              } else if (order.status === "COMPLETED") {
+                await completePayPal200TTCPayment(order, reqBody, null);
+                await paymentRepo.update200ttcPayment(
+                  { isPaymentCheck: true },
+                  obj._id,
+                );
+              } else {
+                await paymentRepo.update200ttcPayment(
+                  { isPaymentCheck: true },
+                  obj._id,
+                );
+                await helper.complete200TTCEmail(obj);
+              }
+            } catch (err) {
+              console.error("Error in updatePaymentStatusForcefully PayPal:", err);
             }
           } else {
-            await paymentRepo.update200ttcPayment(
-              { isPaymentCheck: true },
-              obj._id,
-            );
-            await helper.complete200TTCEmail(obj);
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (
+              payments.items &&
+              payments.items.length > 0 &&
+              obj.paymentStatus == "pending"
+            ) {
+              const payment =
+                payments.items.find((p) => p.status === "captured") ||
+                payments.items[0];
+              if (payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  await paymentRepo.update200ttcPayment(
+                    { paymentStatus: "paid", isPaymentCheck: true },
+                    obj._id,
+                  );
+                  const reqBody = {
+                    password: helper.genratePass(6),
+                    installment: "2nd",
+                  };
+                  await savePranaArambhOn200TTC(obj, reqBody);
+                  await helper.send200TTCInstalmentEmail(obj, reqBody);
+                  // Track purchase event with Meta Conversions API
+                  paymentTrackingService.track200TTCPurchase(
+                    {
+                      paymentId: payment.id,
+                      clientIp: "",
+                      userAgent: "",
+                      fbc: "",
+                      fbp: "",
+                    },
+                    {
+                      email: obj.email,
+                      phoneNumber: obj.phoneNumber,
+                      name: obj.name,
+                      price: obj.price,
+                      currency: obj.currency,
+                    },
+                  );
+                }
+              }
+            } else {
+              await paymentRepo.update200ttcPayment(
+                { isPaymentCheck: true },
+                obj._id,
+              );
+              await helper.complete200TTCEmail(obj);
+            }
           }
+        } catch (err) {
+          console.error(
+            `[cron] updatePaymentStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
         }
       }
       resolve(1);
@@ -1786,17 +1850,20 @@ async function processSwaraSadhanaRazorpay(obj) {
   }
 }
 
-function updateSwaraSadhanaPaymentStatusForcefully() {
+function updateSwaraSadhanaPaymentStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 3 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 10 * 60 * 1000);
-      const paymentData =
-        await paymentRepo.updateSwaraSadhanaPaymentStatusForcefully(
-          tenMinutesAhead.toISOString(),
-          fiveMinutesAhead.toISOString(),
-        );
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updateSwaraSadhanaPaymentStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
+          );
       for (const obj of paymentData) {
         try {
           if (obj.paymentType == "stripe") {
@@ -2128,173 +2195,186 @@ function getPaypalPaymentResultLiveClasses(reqBody, req = null) {
   });
 }
 
-function updateOnlineSadhanaPaymentStatusForcefully() {
+function updateOnlineSadhanaPaymentStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const mentors = await courseRepo.getCourseBySlug("online-yoga-classes");
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 60 * 60 * 1000);
-      const paymentData =
-        await paymentRepo.updateOnlineSadhanaPaymentStatusForcefully(
-          tenMinutesAhead.toISOString(),
-          fiveMinutesAhead.toISOString(),
-        );
-      for (const obj of paymentData) {
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updateOnlineSadhanaPaymentStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
           );
-          if (session.payment_status == "paid") {
-            const pass = helper.genratePass(6);
-            await studentRepo.createStudent({
-              firstName: obj.name,
-              email: obj.email,
-              phoneNumber: obj.phone,
-              isActive: true,
-              password: pass,
-              paymentCourseId: constants.COURSE.ONLINE_LIVE_CLASSES,
-              course: obj.courses,
-              source: `onlineSadhana_${obj._id}_${obj.month}`,
-            });
-            await paymentRepo.liveCourseUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            // Track Live Class purchase (Stripe - forced status check)
-            try {
-              await paymentTrackingService.trackLiveClassPurchase(
-                {
-                  paymentId: session.payment_intent,
-                  clientIp: "",
-                  userAgent: "",
-                },
-                {
-                  email: obj.email,
-                  phone: obj.phone,
-                  name: obj.name,
-                  price: obj.price,
-                  currency: obj.currency,
-                },
-              );
-            } catch (e) {
-              console.error(
-                "Live Class purchase tracking (Stripe force) failed:",
-                e?.message || e,
-              );
-            }
-            for (let coursObj of obj.courses) {
-              var item = mentors.teachersData.find(
-                (obj) => coursObj.id == obj.id,
-              );
-              if (item) {
-                await helper.onlineSadhanaClassSendMail(
-                  obj.name,
-                  obj.email,
-                  item,
-                  pass,
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
+            );
+            if (session.payment_status == "paid") {
+              const pass = helper.genratePass(6);
+              await studentRepo.createStudent({
+                firstName: obj.name,
+                email: obj.email,
+                phoneNumber: obj.phone,
+                isActive: true,
+                password: pass,
+                paymentCourseId: constants.COURSE.ONLINE_LIVE_CLASSES,
+                course: obj.courses,
+                source: `onlineSadhana_${obj._id}_${obj.month}`,
+              });
+              await paymentRepo.liveCourseUpdateById(obj._id, {
+                paymentStatus: "paid",
+                isPaymentCheck: true,
+              });
+              // Track Live Class purchase (Stripe - forced status check)
+              try {
+                await paymentTrackingService.trackLiveClassPurchase(
+                  {
+                    paymentId: session.payment_intent,
+                    clientIp: "",
+                    userAgent: "",
+                  },
+                  {
+                    email: obj.email,
+                    phone: obj.phone,
+                    name: obj.name,
+                    price: obj.price,
+                    currency: obj.currency,
+                  },
+                );
+              } catch (e) {
+                console.error(
+                  "Live Class purchase tracking (Stripe force) failed:",
+                  e?.message || e,
                 );
               }
-            }
-          } else {
-            await paymentRepo.liveCourseUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeOnlineSadhanaEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          await processPayPalCronPayment(obj, {
-            logLabel: "updateOnlineSadhanaPaymentStatusForcefully",
-            getById: (id) => paymentRepo.getOneFromLiveCourse(id),
-            markChecked: (id) =>
-              paymentRepo.liveCourseUpdateById(id, { isPaymentCheck: true }),
-            captureOrder: (orderId, payDbId) =>
-              capturePayPalOrder(orderId, payDbId),
-            completePayment: (order, record) =>
-              completePayPalLiveClassesPayment(
-                order,
-                {
-                  payDbId: record._id,
-                  paypalOrderId: record.paymentId,
-                  password: helper.genratePass(6),
-                },
-                null,
-              ),
-            sendReminder: (record) => helper.completeOnlineSadhanaEmail(record),
-          });
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items[0];
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                const pass = helper.genratePass(6);
-                await studentRepo.createStudent({
-                  firstName: obj.name,
-                  email: obj.email,
-                  phoneNumber: obj.phone,
-                  isActive: true,
-                  password: pass,
-                  paymentCourseId: constants.COURSE.ONLINE_LIVE_CLASSES,
-                  course: obj.courses,
-                  source: `onlineSadhana_${obj._id}_${obj.month}`,
-                });
-                await paymentRepo.liveCourseUpdateById(obj._id, {
-                  paymentStatus: "paid",
-                  isPaymentCheck: true,
-                });
-                // Track Live Class purchase (Razorpay - forced status check)
-                try {
-                  await paymentTrackingService.trackLiveClassPurchase(
-                    {
-                      paymentId: payment.id,
-                      clientIp: "",
-                      userAgent: "",
-                    },
-                    {
-                      email: obj.email,
-                      phone: obj.phone,
-                      name: obj.name,
-                      price: obj.price,
-                      currency: obj.currency,
-                    },
-                  );
-                } catch (e) {
-                  console.error(
-                    "Live Class purchase tracking (Razorpay force) failed:",
-                    e?.message || e,
+              for (let coursObj of obj.courses) {
+                var item = mentors.teachersData.find(
+                  (obj) => coursObj.id == obj.id,
+                );
+                if (item) {
+                  await helper.onlineSadhanaClassSendMail(
+                    obj.name,
+                    obj.email,
+                    item,
+                    pass,
                   );
                 }
-                for (let coursObj of obj.courses) {
-                  var item = mentors.teachersData.find(
-                    (obj) => coursObj.id == obj.id,
-                  );
-                  if (item) {
+              }
+            } else {
+              await paymentRepo.liveCourseUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completeOnlineSadhanaEmail(obj);
+            }
+          } else if (obj.paymentType == "paypal") {
+            await processPayPalCronPayment(obj, {
+              logLabel: "updateOnlineSadhanaPaymentStatusForcefully",
+              getById: (id) => paymentRepo.getOneFromLiveCourse(id),
+              markChecked: (id) =>
+                paymentRepo.liveCourseUpdateById(id, { isPaymentCheck: true }),
+              captureOrder: (orderId, payDbId) =>
+                capturePayPalOrder(orderId, payDbId),
+              completePayment: (order, record) =>
+                completePayPalLiveClassesPayment(
+                  order,
+                  {
+                    payDbId: record._id,
+                    paypalOrderId: record.paymentId,
+                    password: helper.genratePass(6),
+                  },
+                  null,
+                ),
+              sendReminder: (record) => helper.completeOnlineSadhanaEmail(record),
+            });
+          } else {
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (payments.items && payments.items.length > 0) {
+              const payment =
+                payments.items.find((p) => p.status === "captured") ||
+                payments.items[0];
+              if (payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  const pass = helper.genratePass(6);
+                  await studentRepo.createStudent({
+                    firstName: obj.name,
+                    email: obj.email,
+                    phoneNumber: obj.phone,
+                    isActive: true,
+                    password: pass,
+                    paymentCourseId: constants.COURSE.ONLINE_LIVE_CLASSES,
+                    course: obj.courses,
+                    source: `onlineSadhana_${obj._id}_${obj.month}`,
+                  });
+                  await paymentRepo.liveCourseUpdateById(obj._id, {
+                    paymentStatus: "paid",
+                    isPaymentCheck: true,
+                  });
+                  // Track Live Class purchase (Razorpay - forced status check)
+                  try {
+                    await paymentTrackingService.trackLiveClassPurchase(
+                      {
+                        paymentId: payment.id,
+                        clientIp: "",
+                        userAgent: "",
+                      },
+                      {
+                        email: obj.email,
+                        phone: obj.phone,
+                        name: obj.name,
+                        price: obj.price,
+                        currency: obj.currency,
+                      },
+                    );
+                  } catch (e) {
+                    console.error(
+                      "Live Class purchase tracking (Razorpay force) failed:",
+                      e?.message || e,
+                    );
+                  }
+                  for (let coursObj of obj.courses) {
+                    var item = mentors.teachersData.find(
+                      (obj) => coursObj.id == obj.id,
+                    );
                     if (item) {
-                      await helper.onlineSadhanaClassSendMail(
-                        obj.name,
-                        obj.email,
-                        item,
-                        pass,
-                      );
+                      if (item) {
+                        await helper.onlineSadhanaClassSendMail(
+                          obj.name,
+                          obj.email,
+                          item,
+                          pass,
+                        );
+                      }
                     }
                   }
                 }
               }
+            } else {
+              await paymentRepo.liveCourseUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completeOnlineSadhanaEmail(obj);
             }
-          } else {
-            await paymentRepo.liveCourseUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeOnlineSadhanaEmail(obj);
           }
+        } catch (err) {
+          console.error(
+            `[cron] updateOnlineSadhanaPaymentStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
         }
       }
       resolve(1);
@@ -2381,104 +2461,67 @@ function checkoutStripe(reqBody) {
     }
   });
 }
-function updatePranaArambhPaymentStatusForcefully() {
+function updatePranaArambhPaymentStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 40 * 60 * 1000);
       let course = constants.COURSE.PRANA_ARAMBHA;
-      const paymentData =
-        await paymentRepo.updatePranaArambhPaymentStatusForcefully(
-          tenMinutesAhead.toISOString(),
-          fiveMinutesAhead.toISOString(),
-        );
-      for (const obj of paymentData) {
-        let coursetitle = await courseRepo.getCourseById(course);
-        let studentData = await studentRepo.getStudentById(obj.studentId);
-        if (obj.paymentBy == "Stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updatePranaArambhPaymentStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
           );
-          if (session.payment_status == "paid") {
-            await paymentRepo.updatePranaArambhPaymentUserData(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            if (
-              studentData.paymentCourseId ==
-              constants.COURSE.FOUNDATION_SPIRITUALITY
-            ) {
-              await helper.completeFoundationOfSpiritualityMail({
-                firstName: studentData.firstName,
-                email: studentData.email,
-                password: studentData.password,
-              });
-              course = studentData.paymentCourseId;
-            } else {
-              let date = new Date();
-              let replacement = {
-                name: studentData.firstName,
-                course: coursetitle,
-                email: studentData.email,
-                date: date.toString(),
-                password: studentData.password,
-              };
-              await helper.sendPranaArambhEmail(replacement);
-            }
-            let updatedCourses = studentData.course.includes(course)
-              ? studentData.course
-              : [...studentData.course, course];
-            await studentRepo.updateStudentCourse(
-              obj.studentId,
-              updatedCourses,
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          let coursetitle = await courseRepo.getCourseById(course);
+          let studentData = await studentRepo.getStudentById(obj.studentId);
+          if (obj.paymentBy == "Stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
             );
-          } else {
-            await paymentRepo.updatePranaArambhPaymentUserData(obj._id, {
-              isPaymentCheck: true,
-            });
-            if (
-              studentData.paymentCourseId ==
-              constants.COURSE.FOUNDATION_SPIRITUALITY
-            ) {
-              await helper.completefOSEmail(studentData);
-            } else {
-              await helper.completePranaArambhEmail(studentData);
-            }
-            // let updatedCourses = studentData.course.includes(course)
-            //   ? studentData.course
-            //   : [...studentData.course, course];
-            // await studentRepo.updateStudentCourse(
-            //   obj.studentId,
-            //   updatedCourses
-            // );
-          }
-        } else if (obj.paymentBy == "Paypal") {
-          await processPayPalCronPayment(obj, {
-            logLabel: "updatePranaArambhPaymentStatusForcefully",
-            getById: (id) => paymentRepo.getPranaArambhPaymentDetailsById(id),
-            markChecked: (id) =>
-              paymentRepo.updatePranaArambhPaymentUserData(id, {
+            if (session.payment_status == "paid") {
+              await paymentRepo.updatePranaArambhPaymentUserData(obj._id, {
+                paymentStatus: "paid",
                 isPaymentCheck: true,
-              }),
-            captureOrder: (orderId, payDbId) =>
-              captureOrderByRequestId(
-                orderId,
-                `prana-arambha-capture-${payDbId}-${orderId}`,
-              ),
-            completePayment: (order, record) =>
-              completePayPalPranaArambhaPayment(
-                order,
-                {
-                  payDbId: record._id,
-                  paypalOrderId: record.paymentId,
-                },
-                null,
-              ),
-            sendReminder: async () => {
-              if (!studentData) {
-                return;
+              });
+              if (
+                studentData.paymentCourseId ==
+                constants.COURSE.FOUNDATION_SPIRITUALITY
+              ) {
+                await helper.completeFoundationOfSpiritualityMail({
+                  firstName: studentData.firstName,
+                  email: studentData.email,
+                  password: studentData.password,
+                });
+                course = studentData.paymentCourseId;
+              } else {
+                let date = new Date();
+                let replacement = {
+                  name: studentData.firstName,
+                  course: coursetitle,
+                  email: studentData.email,
+                  date: date.toString(),
+                  password: studentData.password,
+                };
+                await helper.sendPranaArambhEmail(replacement);
               }
+              let updatedCourses = studentData.course.includes(course)
+                ? studentData.course
+                : [...studentData.course, course];
+              await studentRepo.updateStudentCourse(
+                obj.studentId,
+                updatedCourses,
+              );
+            } else {
+              await paymentRepo.updatePranaArambhPaymentUserData(obj._id, {
+                isPaymentCheck: true,
+              });
               if (
                 studentData.paymentCourseId ==
                 constants.COURSE.FOUNDATION_SPIRITUALITY
@@ -2487,75 +2530,125 @@ function updatePranaArambhPaymentStatusForcefully() {
               } else {
                 await helper.completePranaArambhEmail(studentData);
               }
-            },
-          });
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items[0];
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                await paymentRepo.updatePranaArambhPaymentUserData(obj._id, {
-                  paymentStatus: "paid",
+              // let updatedCourses = studentData.course.includes(course)
+              //   ? studentData.course
+              //   : [...studentData.course, course];
+              // await studentRepo.updateStudentCourse(
+              //   obj.studentId,
+              //   updatedCourses
+              // );
+            }
+          } else if (obj.paymentBy == "Paypal") {
+            await processPayPalCronPayment(obj, {
+              logLabel: "updatePranaArambhPaymentStatusForcefully",
+              getById: (id) => paymentRepo.getPranaArambhPaymentDetailsById(id),
+              markChecked: (id) =>
+                paymentRepo.updatePranaArambhPaymentUserData(id, {
                   isPaymentCheck: true,
-                });
+                }),
+              captureOrder: (orderId, payDbId) =>
+                captureOrderByRequestId(
+                  orderId,
+                  `prana-arambha-capture-${payDbId}-${orderId}`,
+                ),
+              completePayment: (order, record) =>
+                completePayPalPranaArambhaPayment(
+                  order,
+                  {
+                    payDbId: record._id,
+                    paypalOrderId: record.paymentId,
+                  },
+                  null,
+                ),
+              sendReminder: async () => {
+                if (!studentData) {
+                  return;
+                }
                 if (
                   studentData.paymentCourseId ==
                   constants.COURSE.FOUNDATION_SPIRITUALITY
                 ) {
-                  await helper.completeFoundationOfSpiritualityMail({
-                    firstName: studentData.firstName,
-                    email: studentData.email,
-                    password: studentData.password,
-                  });
-                  course = studentData.paymentCourseId;
+                  await helper.completefOSEmail(studentData);
                 } else {
-                  let date = new Date();
-                  let replacement = {
-                    name: studentData.firstName,
-                    course: coursetitle,
-                    email: studentData.email,
-                    date: date.toString(),
-                    password: studentData.password,
-                  };
-                  await helper.sendPranaArambhEmail(replacement);
+                  await helper.completePranaArambhEmail(studentData);
                 }
-                let updatedCourses = studentData.course.includes(course)
-                  ? studentData.course
-                  : [...studentData.course, course];
-                await studentRepo.updateStudentCourse(
-                  obj.studentId,
-                  updatedCourses,
-                );
-              }
-            }
-          } else {
-            await paymentRepo.updatePranaArambhPaymentUserData(obj._id, {
-              isPaymentCheck: true,
+              },
             });
-            if (
-              studentData.paymentCourseId ==
-              constants.COURSE.FOUNDATION_SPIRITUALITY
-            ) {
-              await helper.completefOSEmail(studentData);
+          } else {
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (payments.items && payments.items.length > 0) {
+              const payment =
+                payments.items.find((p) => p.status === "captured") ||
+                payments.items[0];
+              if (payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  await paymentRepo.updatePranaArambhPaymentUserData(obj._id, {
+                    paymentStatus: "paid",
+                    isPaymentCheck: true,
+                  });
+                  if (
+                    studentData.paymentCourseId ==
+                    constants.COURSE.FOUNDATION_SPIRITUALITY
+                  ) {
+                    await helper.completeFoundationOfSpiritualityMail({
+                      firstName: studentData.firstName,
+                      email: studentData.email,
+                      password: studentData.password,
+                    });
+                    course = studentData.paymentCourseId;
+                  } else {
+                    let date = new Date();
+                    let replacement = {
+                      name: studentData.firstName,
+                      course: coursetitle,
+                      email: studentData.email,
+                      date: date.toString(),
+                      password: studentData.password,
+                    };
+                    await helper.sendPranaArambhEmail(replacement);
+                  }
+                  let updatedCourses = studentData.course.includes(course)
+                    ? studentData.course
+                    : [...studentData.course, course];
+                  await studentRepo.updateStudentCourse(
+                    obj.studentId,
+                    updatedCourses,
+                  );
+                }
+              }
             } else {
-              await helper.completePranaArambhEmail(studentData);
+              await paymentRepo.updatePranaArambhPaymentUserData(obj._id, {
+                isPaymentCheck: true,
+              });
+              if (
+                studentData.paymentCourseId ==
+                constants.COURSE.FOUNDATION_SPIRITUALITY
+              ) {
+                await helper.completefOSEmail(studentData);
+              } else {
+                await helper.completePranaArambhEmail(studentData);
+              }
+              // let updatedCourses = studentData.course.includes(course)
+              //   ? studentData.course
+              //   : [...studentData.course, course];
+              // await studentRepo.updateStudentCourse(
+              //   obj.studentId,
+              //   updatedCourses
+              // );
             }
-            // let updatedCourses = studentData.course.includes(course)
-            //   ? studentData.course
-            //   : [...studentData.course, course];
-            // await studentRepo.updateStudentCourse(
-            //   obj.studentId,
-            //   updatedCourses
-            // );
           }
+        } catch (err) {
+          console.error(
+            `[cron] updatePranaArambhPaymentStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
         }
       }
       resolve(1);
@@ -2680,417 +2773,406 @@ async function processPayPalCronPayment(obj, options) {
   }
 }
 
-function updatePranicPurificationStatusForcefully() {
+//#region PayPal reconciliation cron
+// The per-course *StatusForcefully crons look at a PayPal order only once, a few
+// minutes after checkout, then set isPaymentCheck=true and never look again. If
+// the student approved later, the capture came back PENDING, or the browser
+// never returned to /confirmation, the order stayed "pending" in our DB even
+// though PayPal took the money. This pass re-checks unpaid PayPal orders for
+// every course until they settle, using each course's own result function so
+// capture request ids, emails and course access match the normal flow.
+
+function build200TTCPayPalReconcileBody(record) {
+  // Same rule the checkout page uses: a remaining balance means 1st installment.
+  const dueAmount = Number(record.dueAmount) || 0;
+  return {
+    password: helper.genratePass(6),
+    installment: dueAmount > 0 ? "1st" : "2nd",
+    dueAmnt: dueAmount,
+  };
+}
+
+const PAYPAL_RECONCILE_HANDLERS = {
+  twoHundredTTC: {
+    getResult: (body) => getPaypalPaymentResult200TTC(body, null),
+    extraBody: build200TTCPayPalReconcileBody,
+  },
+  liveClasses: {
+    getResult: (body) => getPaypalPaymentResultLiveClasses(body, null),
+    extraBody: () => ({ password: helper.genratePass(6) }),
+  },
+  swaraSadhana: {
+    getResult: (body) => getPaypalPaymentResultSwaraSadhana(body, null),
+    extraBody: () => ({ isPaymentCheck: true }),
+  },
+  pranaArambha: {
+    getResult: (body) => getPaypalPaymentResultPranaArambha(body, null),
+  },
+  pranicPurification: {
+    getResult: (body) => getPaypalPaymentResultPranicPurification(body, null),
+    extraBody: () => ({ password: helper.genratePass(6) }),
+  },
+  pranicPurificationII: {
+    getResult: (body) => getPaypalPaymentResultPranicPurificationII(body, null),
+    extraBody: () => ({ password: helper.genratePass(6) }),
+  },
+  pranayamaCertification: {
+    getResult: (body) =>
+      getPaypalPaymentResultPranayamaCertification(body, null),
+    extraBody: () => ({ password: helper.genratePass(6) }),
+  },
+  rishikesh: {
+    getResult: (body) => getPaypalPaymentResultRishikesh(body, null),
+  },
+  bali: {
+    getResult: (body) => getPaypalPaymentResultBali(body, null),
+  },
+  mysoreTTC: {
+    getResult: (body) => getPaypalPaymentResultMysoreTTC(body, null),
+  },
+  retreat: {
+    getResult: (body) => getPaypalPaymentResultRetreat(body, null),
+  },
+  personalGuidance: {
+    getResult: (body) => getPaypalPaymentResultPg(body, null),
+  },
+};
+
+function readPositiveNumberEnv(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+let isPayPalReconcileRunning = false;
+
+/**
+ * Re-checks unpaid PayPal orders for all courses and completes the ones PayPal
+ * reports as paid.
+ *
+ * - COMPLETED order (money already taken): always recorded as paid.
+ * - APPROVED order (student approved, not yet captured): captured only while
+ *   the order is young (PAYPAL_RECONCILE_CAPTURE_MAX_HOURS) and only if the
+ *   student has not already paid for the course on a newer order, so a retry
+ *   never turns into a double charge.
+ * - Anything else (CREATED, VOIDED, expired/404): left alone, retried next run.
+ *
+ * Records younger than PAYPAL_RECONCILE_MIN_AGE_MINUTES are skipped so this
+ * never races the checkout page or the per-course crons on a fresh order.
+ */
+async function reconcilePendingPayPalPayments(options = {}) {
+  if (isPayPalReconcileRunning) {
+    return { skipped: true, reason: "already running" };
+  }
+  isPayPalReconcileRunning = true;
+
+  const dryRun = !!options.dryRun;
+  const lookbackDays =
+    options.lookbackDays ??
+    readPositiveNumberEnv("PAYPAL_RECONCILE_LOOKBACK_DAYS", 90);
+  const minAgeMinutes =
+    options.minAgeMinutes ??
+    readPositiveNumberEnv("PAYPAL_RECONCILE_MIN_AGE_MINUTES", 75);
+  const captureMaxHours =
+    options.captureMaxHours ??
+    readPositiveNumberEnv("PAYPAL_RECONCILE_CAPTURE_MAX_HOURS", 3);
+
+  const now = Date.now();
+  const startDate = new Date(now - lookbackDays * 24 * 60 * 60 * 1000);
+  const endDate = new Date(now - minAgeMinutes * 60 * 1000);
+  const summary = {
+    checked: 0,
+    completed: [],
+    captured: [],
+    skippedNewerPaid: [],
+    stillPending: 0,
+    errors: [],
+  };
+
+  try {
+    for (const sourceKey of paymentRepo.getPayPalReconcileSourceKeys()) {
+      const handler = PAYPAL_RECONCILE_HANDLERS[sourceKey];
+      if (!handler) {
+        continue;
+      }
+
+      let records = [];
+      try {
+        records = await paymentRepo.getUnpaidPayPalPayments(
+          sourceKey,
+          startDate,
+          endDate,
+        );
+      } catch (err) {
+        summary.errors.push({ sourceKey, error: err.message });
+        continue;
+      }
+
+      for (const record of records) {
+        summary.checked += 1;
+        const label = `${sourceKey}:${record._id}:${record.paymentId}`;
+        try {
+          const order = await getPayPalOrder(record.paymentId);
+
+          if (order.status === "APPROVED") {
+            const ageHours =
+              (now - new Date(record.created).getTime()) / (60 * 60 * 1000);
+            if (ageHours > captureMaxHours) {
+              summary.stillPending += 1;
+              continue;
+            }
+            if (await paymentRepo.hasNewerPaidPayment(sourceKey, record)) {
+              summary.skippedNewerPaid.push(label);
+              continue;
+            }
+          } else if (order.status !== "COMPLETED") {
+            summary.stillPending += 1;
+            continue;
+          }
+
+          if (dryRun) {
+            (order.status === "APPROVED"
+              ? summary.captured
+              : summary.completed
+            ).push(`${label} (dry run)`);
+            continue;
+          }
+
+          const result = await handler.getResult({
+            payDbId: record._id,
+            paypalOrderId: record.paymentId,
+            ...(handler.extraBody ? handler.extraBody(record) : {}),
+          });
+          if (result?.data?.status === "success") {
+            (order.status === "APPROVED"
+              ? summary.captured
+              : summary.completed
+            ).push(label);
+          } else {
+            summary.stillPending += 1;
+          }
+        } catch (err) {
+          // 404 = PayPal no longer has the order (never approved and expired).
+          if (err.response?.status === 404) {
+            summary.stillPending += 1;
+            continue;
+          }
+          // e.g. capture status PENDING ("PayPal payment was not completed"):
+          // leave it unpaid and try again on the next run.
+          summary.errors.push({
+            record: label,
+            error: err.response?.data?.message || err.message,
+          });
+        }
+      }
+    }
+  } finally {
+    isPayPalReconcileRunning = false;
+  }
+
+  if (
+    summary.completed.length ||
+    summary.captured.length ||
+    summary.skippedNewerPaid.length ||
+    summary.errors.length
+  ) {
+    console.log(
+      `[PayPal reconcile${dryRun ? " DRY RUN" : ""}]`,
+      JSON.stringify(summary),
+    );
+  }
+  return summary;
+}
+//#endregion
+
+//#region Stripe / Razorpay reconciliation cron
+// Same problem as PayPal: each course cron checks a Stripe/Razorpay payment
+// once, shortly after checkout, then never again. This pass finds "pending"
+// records that Stripe/Razorpay report as paid and hands each one to the
+// course's own cron function, so the existing paid branch (status update,
+// student account, emails, tracking) runs unchanged. Records the gateway does
+// not report as paid are never handed over, so no reminder emails are sent.
+
+// course key -> that course's existing cron function (accepts records).
+const GATEWAY_RECONCILE_CRONS = {
+  twoHundredTTC: (records) => updatePaymentStatusForcefully(records),
+  liveClasses: (records) => updateOnlineSadhanaPaymentStatusForcefully(records),
+  swaraSadhana: (records) => updateSwaraSadhanaPaymentStatusForcefully(records),
+  pranaArambha: (records) => updatePranaArambhPaymentStatusForcefully(records),
+  pranicPurification: (records) =>
+    updatePranicPurificationStatusForcefully(records),
+  pranicPurificationII: (records) =>
+    updatePranicPurificationIIStatusForcefully(records),
+  pranayamaCertification: (records) =>
+    updatePranayamaCertificationStatusForcefully(records),
+  rishikesh: (records) => updateRishikeshStatusForcefully(records),
+  bali: (records) => updateBaliStatusForcefully(records),
+  mysoreTTC: (records) => updateMysoreStatusForcefully(records),
+  retreat: (records) => updateRetreatStatusForcefully(records),
+  personalGuidance: (records) => updatePgStatusForcefully(records),
+};
+
+// Live keys can only read live sessions (cs_live_), test keys test ones.
+function getStripeSessionPrefix() {
+  return String(process.env.STRIP_KEY || "").includes("_live_")
+    ? "cs_live_"
+    : "cs_test_";
+}
+
+// Same "paid" rule the course crons use for Stripe.
+async function isStripeSessionPaid(sessionId) {
+  const session = await stripe.checkout.sessions.retrieve(sessionId);
+  return session.payment_status == "paid";
+}
+
+// Same "paid" rule the course crons use for Razorpay: a captured payment.
+async function isRazorpayOrderCaptured(orderId) {
+  const payments = await razorpay.orders.fetchPayments(orderId);
+  return (payments.items || []).some((p) => p.status === "captured");
+}
+
+let isGatewayReconcileRunning = false;
+
+/**
+ * Re-checks pending Stripe and Razorpay payments for all courses and completes
+ * the ones the gateway reports as paid, through the course's own cron logic.
+ * Nothing is captured or charged here: Stripe "paid" and Razorpay "captured"
+ * mean the money has already been taken.
+ *
+ * Records younger than PAYMENT_RECONCILE_MIN_AGE_MINUTES (default 75) are left
+ * to the checkout page and the per-course crons (whose windows end at <= 60).
+ */
+async function reconcilePendingStripeRazorpayPayments(options = {}) {
+  if (isGatewayReconcileRunning) {
+    return { skipped: true, reason: "already running" };
+  }
+  isGatewayReconcileRunning = true;
+
+  const dryRun = !!options.dryRun;
+  const lookbackDays =
+    options.lookbackDays ??
+    readPositiveNumberEnv("PAYMENT_RECONCILE_LOOKBACK_DAYS", 90);
+  const minAgeMinutes =
+    options.minAgeMinutes ??
+    readPositiveNumberEnv("PAYMENT_RECONCILE_MIN_AGE_MINUTES", 75);
+
+  const now = Date.now();
+  const startDate = new Date(now - lookbackDays * 24 * 60 * 60 * 1000);
+  const endDate = new Date(now - minAgeMinutes * 60 * 1000);
+  const gateways = [
+    { name: "stripe", idPrefix: getStripeSessionPrefix(), isPaid: isStripeSessionPaid },
+    { name: "razorpay", idPrefix: "order_", isPaid: isRazorpayOrderCaptured },
+  ];
+  const summary = {
+    checked: 0,
+    completed: [],
+    paidButNotCompleted: [],
+    stillPending: 0,
+    errors: [],
+  };
+
+  try {
+    for (const sourceKey of paymentRepo.getPayPalReconcileSourceKeys()) {
+      const runCourseCron = GATEWAY_RECONCILE_CRONS[sourceKey];
+      if (!runCourseCron) {
+        continue;
+      }
+
+      for (const gateway of gateways) {
+        let records = [];
+        try {
+          records = await paymentRepo.getPendingGatewayPayments(
+            sourceKey,
+            gateway.name,
+            gateway.idPrefix,
+            startDate,
+            endDate,
+          );
+        } catch (err) {
+          summary.errors.push({ sourceKey, gateway: gateway.name, error: err.message });
+          continue;
+        }
+
+        for (const record of records) {
+          summary.checked += 1;
+          const label = `${sourceKey}:${gateway.name}:${record._id}:${record.paymentId}`;
+          try {
+            if (!(await gateway.isPaid(record.paymentId))) {
+              summary.stillPending += 1;
+              continue;
+            }
+            if (dryRun) {
+              summary.completed.push(`${label} (dry run)`);
+              continue;
+            }
+
+            // The course cron logs its own per-record errors, so confirm the
+            // outcome from the database rather than trusting the return value.
+            await runCourseCron([record]);
+            const status = await paymentRepo.getReconcilePaymentStatus(
+              sourceKey,
+              record._id,
+            );
+            (status === "paid"
+              ? summary.completed
+              : summary.paidButNotCompleted
+            ).push(label);
+          } catch (err) {
+            summary.errors.push({
+              record: label,
+              error: err?.error?.description || err?.message || String(err),
+            });
+          }
+        }
+      }
+    }
+  } finally {
+    isGatewayReconcileRunning = false;
+  }
+
+  if (
+    summary.completed.length ||
+    summary.paidButNotCompleted.length ||
+    summary.errors.length
+  ) {
+    console.log(
+      `[Stripe/Razorpay reconcile${dryRun ? " DRY RUN" : ""}]`,
+      JSON.stringify(summary),
+    );
+  }
+  return summary;
+}
+//#endregion
+
+function updatePranicPurificationStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 10 * 60 * 1000);
-      const paymentData =
-        await paymentRepo.updatePranicPurificationStatusForcefully(
-          tenMinutesAhead.toISOString(),
-          fiveMinutesAhead.toISOString(),
-        );
-      for (const obj of paymentData) {
-        const password = helper.genratePass(6);
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updatePranicPurificationStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
           );
-          if (session.payment_status == "paid") {
-            await paymentRepo.pranicPurificationUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            createPranicPurificationStudent(obj, password);
-            helper.completePranicPurificationAutomationEmail(obj, password);
-            paymentTrackingService.trackPranicPurificationPurchase(
-              {
-                paymentId: session.payment_intent,
-                clientIp: "",
-                userAgent: "",
-                fbc: "",
-                fbp: "",
-              },
-              {
-                email: obj.email,
-                phoneNumber: obj.phoneNumber,
-                name: obj.name,
-                price: obj.price,
-                currency: obj.currency,
-              },
-            );
-          } else {
-            await paymentRepo.pranicPurificationUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completePranicPurificationEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          await processPayPalCronPayment(obj, {
-            logLabel: "updatePranicPurificationStatusForcefully",
-            getById: (id) =>
-              paymentRepo.getPranicPurificationPaymentDetailsById(id),
-            markChecked: (id) =>
-              paymentRepo.pranicPurificationUpdateById(id, {
-                isPaymentCheck: true,
-              }),
-            captureOrder: (orderId, payDbId) =>
-              captureOrderByRequestId(
-                orderId,
-                `pranic-capture-${payDbId}-${orderId}`,
-              ),
-            completePayment: (order, record) =>
-              completePayPalPranicPurificationPayment(
-                order,
-                {
-                  payDbId: record._id,
-                  paypalOrderId: record.paymentId,
-                  password,
-                },
-                null,
-              ),
-            sendReminder: (record) =>
-              helper.completePranicPurificationEmail(record),
-          });
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items[0];
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                await paymentRepo.pranicPurificationUpdateById(obj._id, {
-                  paymentStatus: "paid",
-                  isPaymentCheck: true,
-                });
-                createPranicPurificationStudent(obj, password);
-                helper.completePranicPurificationAutomationEmail(obj, password);
-                paymentTrackingService.trackPranicPurificationPurchase(
-                  {
-                    paymentId: obj.paymentId,
-                    clientIp: "",
-                    userAgent: "",
-                    fbc: "",
-                    fbp: "",
-                  },
-                  {
-                    email: obj.email,
-                    phoneNumber: obj.phoneNumber,
-                    name: obj.name,
-                    price: obj.price,
-                    currency: obj.currency,
-                  },
-                );
-              }
-            }
-          } else {
-            await paymentRepo.pranicPurificationUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completePranicPurificationEmail(obj);
-          }
-        }
-      }
-      resolve(1);
-    } catch (error) {
-      return reject(error);
-    }
-  });
-}
-function updatePranicPurificationIIStatusForcefully() {
-  return new Promise(async (resolve, reject) => {
-    try {
-      const now = new Date();
-      const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
-      const tenMinutesAhead = new Date(now.getTime() - 30 * 60 * 1000);
-      const paymentData =
-        await paymentRepo.updatePranicPurificationIIStatusForcefully(
-          tenMinutesAhead.toISOString(),
-          fiveMinutesAhead.toISOString(),
-        );
       for (const obj of paymentData) {
-        const password = helper.genratePass(6);
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
-          );
-          if (session.payment_status == "paid") {
-            await paymentRepo.pranicPurificationIIUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            createPranicPurificationIIStudent(obj, password);
-            helper.completePranicPurificationIIAutomationEmail(obj, password);
-            paymentTrackingService.trackPranicPurificationIIPurchase(
-              {
-                paymentId: session.payment_intent,
-                clientIp: "",
-                userAgent: "",
-                fbc: "",
-                fbp: "",
-              },
-              {
-                email: obj.email,
-                phoneNumber: obj.phoneNumber,
-                name: obj.name,
-                price: obj.price,
-                currency: obj.currency,
-              },
+        // One failing record must not stop the rest of this run.
+        try {
+          const password = helper.genratePass(6);
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
             );
-          } else {
-            await paymentRepo.pranicPurificationIIUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completePranicPurificationIIEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          await processPayPalCronPayment(obj, {
-            logLabel: "updatePranicPurificationIIStatusForcefully",
-            getById: (id) =>
-              paymentRepo.getPranicPurificationIIPaymentDetailsById(id),
-            markChecked: (id) =>
-              paymentRepo.pranicPurificationIIUpdateById(id, {
-                isPaymentCheck: true,
-              }),
-            captureOrder: (orderId, payDbId) =>
-              captureOrderByRequestId(
-                orderId,
-                `pranic-II-capture-${payDbId}-${orderId}`,
-              ),
-            completePayment: (order, record) =>
-              completePayPalPranicPurificationIIPayment(
-                order,
-                {
-                  payDbId: record._id,
-                  paypalOrderId: record.paymentId,
-                  password,
-                },
-                null,
-              ),
-            sendReminder: (record) =>
-              helper.completePranicPurificationIIEmail(record),
-          });
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items.find((p) => p.status == "captured");
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                await paymentRepo.pranicPurificationIIUpdateById(obj._id, {
-                  paymentStatus: "paid",
-                  isPaymentCheck: true,
-                });
-                createPranicPurificationIIStudent(obj, password);
-                helper.completePranicPurificationIIAutomationEmail(
-                  obj,
-                  password,
-                );
-                paymentTrackingService.trackPranicPurificationIIPurchase(
-                  {
-                    paymentId: obj.paymentId,
-                    clientIp: "",
-                    userAgent: "",
-                    fbc: "",
-                    fbp: "",
-                  },
-                  {
-                    email: obj.email,
-                    phoneNumber: obj.phoneNumber,
-                    name: obj.name,
-                    price: obj.price,
-                    currency: obj.currency,
-                  },
-                );
-              }
-            }
-          } else {
-            await paymentRepo.pranicPurificationIIUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completePranicPurificationIIEmail(obj);
-          }
-        }
-      }
-      resolve(1);
-    } catch (error) {
-      return reject(error);
-    }
-  });
-}
-function updateRishikeshStatusForcefully() {
-  return new Promise(async (resolve, reject) => {
-    try {
-      const now = new Date();
-      const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
-      const tenMinutesAhead = new Date(now.getTime() - 50 * 60 * 1000);
-      const paymentData = await paymentRepo.updateRishikeshStatusForcefully(
-        tenMinutesAhead.toISOString(),
-        fiveMinutesAhead.toISOString(),
-      );
-      for (const obj of paymentData) {
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
-          );
-          if (session.payment_status == "paid") {
-            await paymentRepo.rishikeshUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            helper.sendRishikeshCourseEmail(obj);
-            paymentTrackingService.trackRishikeshPurchase(
-              {
-                paymentId: session.payment_intent,
-                clientIp: "",
-                userAgent: "",
-                fbc: "",
-                fbp: "",
-              },
-              {
-                email: obj.email,
-                phoneNumber: obj.phoneNumber,
-                name: obj.name,
-                price: obj.price,
-                currency: obj.currency,
-              },
-            );
-          } else {
-            await paymentRepo.rishikeshUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeRishikeshEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          try {
-            if (!obj.paymentId) {
-              await paymentRepo.rishikeshUpdateById(obj._id, {
+            if (session.payment_status == "paid") {
+              await paymentRepo.pranicPurificationUpdateById(obj._id, {
+                paymentStatus: "paid",
                 isPaymentCheck: true,
               });
-              await helper.completeRishikeshEmail(obj);
-            } else {
-              const reqBody = {
-                payDbId: obj._id,
-                paypalOrderId: obj.paymentId,
-              };
-              const order = await getPayPalOrder(obj.paymentId);
-              if (order.status === "APPROVED") {
-                const capturedOrder = await capturePayPalOrder(
-                  obj.paymentId,
-                  obj._id,
-                );
-                await completePayPalRishikeshPayment(
-                  capturedOrder,
-                  reqBody,
-                  null,
-                );
-                await paymentRepo.rishikeshUpdateById(obj._id, {
-                  isPaymentCheck: true,
-                });
-              } else if (order.status === "COMPLETED") {
-                await completePayPalRishikeshPayment(order, reqBody, null);
-                await paymentRepo.rishikeshUpdateById(obj._id, {
-                  isPaymentCheck: true,
-                });
-              } else {
-                await paymentRepo.rishikeshUpdateById(obj._id, {
-                  isPaymentCheck: true,
-                });
-                await helper.completeRishikeshEmail(obj);
-              }
-            }
-          } catch (err) {
-            console.error(
-              "Error in updateRishikeshStatusForcefully PayPal:",
-              err,
-            );
-          }
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items[0];
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                await paymentRepo.rishikeshUpdateById(obj._id, {
-                  paymentStatus: "paid",
-                  isPaymentCheck: true,
-                });
-                helper.sendRishikeshCourseEmail(obj);
-                paymentTrackingService.trackRishikeshPurchase(
-                  {
-                    paymentId: obj.paymentId,
-                    clientIp: "",
-                    userAgent: "",
-                    fbc: "",
-                    fbp: "",
-                  },
-                  {
-                    email: obj.email,
-                    phoneNumber: obj.phoneNumber,
-                    name: obj.name,
-                    price: obj.price,
-                    currency: obj.currency,
-                  },
-                );
-              }
-            }
-          } else {
-            await paymentRepo.rishikeshUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeRishikeshEmail(obj);
-          }
-        }
-      }
-      resolve(1);
-    } catch (error) {
-      return reject(error);
-    }
-  });
-}
-function updateMysoreStatusForcefully() {
-  return new Promise(async (resolve, reject) => {
-    try {
-      const now = new Date();
-      const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
-      const tenMinutesAhead = new Date(now.getTime() - 50 * 60 * 1000);
-      const paymentData = await paymentRepo.updateMysoreStatusForcefully(
-        tenMinutesAhead.toISOString(),
-        fiveMinutesAhead.toISOString(),
-      );
-      for (const obj of paymentData) {
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
-          );
-          if (session.payment_status == "paid") {
-            await paymentRepo.mysoreTTCUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            helper.sendMysoreTTCCourseEmail(obj);
-            if (paymentTrackingService.trackMysoreTTCPurchase) {
-              paymentTrackingService.trackMysoreTTCPurchase(
+              createPranicPurificationStudent(obj, password);
+              helper.completePranicPurificationAutomationEmail(obj, password);
+              paymentTrackingService.trackPranicPurificationPurchase(
                 {
                   paymentId: session.payment_intent,
                   clientIp: "",
@@ -3106,77 +3188,61 @@ function updateMysoreStatusForcefully() {
                   currency: obj.currency,
                 },
               );
-            }
-          } else {
-            await paymentRepo.mysoreTTCUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeMysoreTTCEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          try {
-            if (!obj.paymentId) {
-              await paymentRepo.mysoreTTCUpdateById(obj._id, {
+            } else {
+              await paymentRepo.pranicPurificationUpdateById(obj._id, {
                 isPaymentCheck: true,
               });
-              await helper.completeMysoreTTCEmail(obj);
-            } else {
-              const reqBody = {
-                payDbId: obj._id,
-                paypalOrderId: obj.paymentId,
-              };
-              const order = await getPayPalOrder(obj.paymentId);
-              if (order.status === "APPROVED") {
-                const capturedOrder = await capturePayPalOrder(
-                  obj.paymentId,
-                  obj._id,
-                );
-                await completePayPalMysoreTTCPayment(
-                  capturedOrder,
-                  reqBody,
-                  null,
-                );
-                await paymentRepo.mysoreTTCUpdateById(obj._id, {
-                  isPaymentCheck: true,
-                });
-              } else if (order.status === "COMPLETED") {
-                await completePayPalMysoreTTCPayment(order, reqBody, null);
-                await paymentRepo.mysoreTTCUpdateById(obj._id, {
-                  isPaymentCheck: true,
-                });
-              } else {
-                await paymentRepo.mysoreTTCUpdateById(obj._id, {
-                  isPaymentCheck: true,
-                });
-                await helper.completeMysoreTTCEmail(obj);
-              }
+              await helper.completePranicPurificationEmail(obj);
             }
-          } catch (err) {
-            console.error(
-              "Error in updateMysoreStatusForcefully PayPal:",
-              err,
-            );
-          }
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items[0];
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                await paymentRepo.mysoreTTCUpdateById(obj._id, {
-                  paymentStatus: "paid",
+          } else if (obj.paymentType == "paypal") {
+            await processPayPalCronPayment(obj, {
+              logLabel: "updatePranicPurificationStatusForcefully",
+              getById: (id) =>
+                paymentRepo.getPranicPurificationPaymentDetailsById(id),
+              markChecked: (id) =>
+                paymentRepo.pranicPurificationUpdateById(id, {
                   isPaymentCheck: true,
-                });
-                helper.sendMysoreTTCCourseEmail(obj);
-                if (paymentTrackingService.trackMysoreTTCPurchase) {
-                  paymentTrackingService.trackMysoreTTCPurchase(
+                }),
+              captureOrder: (orderId, payDbId) =>
+                captureOrderByRequestId(
+                  orderId,
+                  `pranic-capture-${payDbId}-${orderId}`,
+                ),
+              completePayment: (order, record) =>
+                completePayPalPranicPurificationPayment(
+                  order,
+                  {
+                    payDbId: record._id,
+                    paypalOrderId: record.paymentId,
+                    password,
+                  },
+                  null,
+                ),
+              sendReminder: (record) =>
+                helper.completePranicPurificationEmail(record),
+            });
+          } else {
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (payments.items && payments.items.length > 0) {
+              const payment =
+                payments.items.find((p) => p.status === "captured") ||
+                payments.items[0];
+              if (payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  await paymentRepo.pranicPurificationUpdateById(obj._id, {
+                    paymentStatus: "paid",
+                    isPaymentCheck: true,
+                  });
+                  createPranicPurificationStudent(obj, password);
+                  helper.completePranicPurificationAutomationEmail(obj, password);
+                  paymentTrackingService.trackPranicPurificationPurchase(
                     {
                       paymentId: obj.paymentId,
                       clientIp: "",
@@ -3194,13 +3260,462 @@ function updateMysoreStatusForcefully() {
                   );
                 }
               }
+            } else {
+              await paymentRepo.pranicPurificationUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completePranicPurificationEmail(obj);
+            }
+          }
+        } catch (err) {
+          console.error(
+            `[cron] updatePranicPurificationStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
+        }
+      }
+      resolve(1);
+    } catch (error) {
+      return reject(error);
+    }
+  });
+}
+function updatePranicPurificationIIStatusForcefully(recordsToRecheck = null) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const now = new Date();
+      const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
+      const tenMinutesAhead = new Date(now.getTime() - 30 * 60 * 1000);
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updatePranicPurificationIIStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
+          );
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          const password = helper.genratePass(6);
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
+            );
+            if (session.payment_status == "paid") {
+              await paymentRepo.pranicPurificationIIUpdateById(obj._id, {
+                paymentStatus: "paid",
+                isPaymentCheck: true,
+              });
+              createPranicPurificationIIStudent(obj, password);
+              helper.completePranicPurificationIIAutomationEmail(obj, password);
+              paymentTrackingService.trackPranicPurificationIIPurchase(
+                {
+                  paymentId: session.payment_intent,
+                  clientIp: "",
+                  userAgent: "",
+                  fbc: "",
+                  fbp: "",
+                },
+                {
+                  email: obj.email,
+                  phoneNumber: obj.phoneNumber,
+                  name: obj.name,
+                  price: obj.price,
+                  currency: obj.currency,
+                },
+              );
+            } else {
+              await paymentRepo.pranicPurificationIIUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completePranicPurificationIIEmail(obj);
+            }
+          } else if (obj.paymentType == "paypal") {
+            await processPayPalCronPayment(obj, {
+              logLabel: "updatePranicPurificationIIStatusForcefully",
+              getById: (id) =>
+                paymentRepo.getPranicPurificationIIPaymentDetailsById(id),
+              markChecked: (id) =>
+                paymentRepo.pranicPurificationIIUpdateById(id, {
+                  isPaymentCheck: true,
+                }),
+              captureOrder: (orderId, payDbId) =>
+                captureOrderByRequestId(
+                  orderId,
+                  `pranic-II-capture-${payDbId}-${orderId}`,
+                ),
+              completePayment: (order, record) =>
+                completePayPalPranicPurificationIIPayment(
+                  order,
+                  {
+                    payDbId: record._id,
+                    paypalOrderId: record.paymentId,
+                    password,
+                  },
+                  null,
+                ),
+              sendReminder: (record) =>
+                helper.completePranicPurificationIIEmail(record),
+            });
+          } else {
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (payments.items && payments.items.length > 0) {
+              const payment = payments.items.find((p) => p.status == "captured");
+              if (payment && payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  await paymentRepo.pranicPurificationIIUpdateById(obj._id, {
+                    paymentStatus: "paid",
+                    isPaymentCheck: true,
+                  });
+                  createPranicPurificationIIStudent(obj, password);
+                  helper.completePranicPurificationIIAutomationEmail(
+                    obj,
+                    password,
+                  );
+                  paymentTrackingService.trackPranicPurificationIIPurchase(
+                    {
+                      paymentId: obj.paymentId,
+                      clientIp: "",
+                      userAgent: "",
+                      fbc: "",
+                      fbp: "",
+                    },
+                    {
+                      email: obj.email,
+                      phoneNumber: obj.phoneNumber,
+                      name: obj.name,
+                      price: obj.price,
+                      currency: obj.currency,
+                    },
+                  );
+                }
+              }
+            } else {
+              await paymentRepo.pranicPurificationIIUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completePranicPurificationIIEmail(obj);
+            }
+          }
+        } catch (err) {
+          console.error(
+            `[cron] updatePranicPurificationIIStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
+        }
+      }
+      resolve(1);
+    } catch (error) {
+      return reject(error);
+    }
+  });
+}
+function updateRishikeshStatusForcefully(recordsToRecheck = null) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const now = new Date();
+      const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
+      const tenMinutesAhead = new Date(now.getTime() - 50 * 60 * 1000);
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updateRishikeshStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
+          );
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
+            );
+            if (session.payment_status == "paid") {
+              await paymentRepo.rishikeshUpdateById(obj._id, {
+                paymentStatus: "paid",
+                isPaymentCheck: true,
+              });
+              helper.sendRishikeshCourseEmail(obj);
+              paymentTrackingService.trackRishikeshPurchase(
+                {
+                  paymentId: session.payment_intent,
+                  clientIp: "",
+                  userAgent: "",
+                  fbc: "",
+                  fbp: "",
+                },
+                {
+                  email: obj.email,
+                  phoneNumber: obj.phoneNumber,
+                  name: obj.name,
+                  price: obj.price,
+                  currency: obj.currency,
+                },
+              );
+            } else {
+              await paymentRepo.rishikeshUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completeRishikeshEmail(obj);
+            }
+          } else if (obj.paymentType == "paypal") {
+            try {
+              if (!obj.paymentId) {
+                await paymentRepo.rishikeshUpdateById(obj._id, {
+                  isPaymentCheck: true,
+                });
+                await helper.completeRishikeshEmail(obj);
+              } else {
+                const reqBody = {
+                  payDbId: obj._id,
+                  paypalOrderId: obj.paymentId,
+                };
+                const order = await getPayPalOrder(obj.paymentId);
+                if (order.status === "APPROVED") {
+                  const capturedOrder = await capturePayPalOrder(
+                    obj.paymentId,
+                    obj._id,
+                  );
+                  await completePayPalRishikeshPayment(
+                    capturedOrder,
+                    reqBody,
+                    null,
+                  );
+                  await paymentRepo.rishikeshUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                } else if (order.status === "COMPLETED") {
+                  await completePayPalRishikeshPayment(order, reqBody, null);
+                  await paymentRepo.rishikeshUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                } else {
+                  await paymentRepo.rishikeshUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                  await helper.completeRishikeshEmail(obj);
+                }
+              }
+            } catch (err) {
+              console.error(
+                "Error in updateRishikeshStatusForcefully PayPal:",
+                err,
+              );
             }
           } else {
-            await paymentRepo.mysoreTTCUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeMysoreTTCEmail(obj);
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (payments.items && payments.items.length > 0) {
+              const payment =
+                payments.items.find((p) => p.status === "captured") ||
+                payments.items[0];
+              if (payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  await paymentRepo.rishikeshUpdateById(obj._id, {
+                    paymentStatus: "paid",
+                    isPaymentCheck: true,
+                  });
+                  helper.sendRishikeshCourseEmail(obj);
+                  paymentTrackingService.trackRishikeshPurchase(
+                    {
+                      paymentId: obj.paymentId,
+                      clientIp: "",
+                      userAgent: "",
+                      fbc: "",
+                      fbp: "",
+                    },
+                    {
+                      email: obj.email,
+                      phoneNumber: obj.phoneNumber,
+                      name: obj.name,
+                      price: obj.price,
+                      currency: obj.currency,
+                    },
+                  );
+                }
+              }
+            } else {
+              await paymentRepo.rishikeshUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completeRishikeshEmail(obj);
+            }
           }
+        } catch (err) {
+          console.error(
+            `[cron] updateRishikeshStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
+        }
+      }
+      resolve(1);
+    } catch (error) {
+      return reject(error);
+    }
+  });
+}
+function updateMysoreStatusForcefully(recordsToRecheck = null) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const now = new Date();
+      const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
+      const tenMinutesAhead = new Date(now.getTime() - 50 * 60 * 1000);
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updateMysoreStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
+          );
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
+            );
+            if (session.payment_status == "paid") {
+              await paymentRepo.mysoreTTCUpdateById(obj._id, {
+                paymentStatus: "paid",
+                isPaymentCheck: true,
+              });
+              helper.sendMysoreTTCCourseEmail(obj);
+              if (paymentTrackingService.trackMysoreTTCPurchase) {
+                paymentTrackingService.trackMysoreTTCPurchase(
+                  {
+                    paymentId: session.payment_intent,
+                    clientIp: "",
+                    userAgent: "",
+                    fbc: "",
+                    fbp: "",
+                  },
+                  {
+                    email: obj.email,
+                    phoneNumber: obj.phoneNumber,
+                    name: obj.name,
+                    price: obj.price,
+                    currency: obj.currency,
+                  },
+                );
+              }
+            } else {
+              await paymentRepo.mysoreTTCUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completeMysoreTTCEmail(obj);
+            }
+          } else if (obj.paymentType == "paypal") {
+            try {
+              if (!obj.paymentId) {
+                await paymentRepo.mysoreTTCUpdateById(obj._id, {
+                  isPaymentCheck: true,
+                });
+                await helper.completeMysoreTTCEmail(obj);
+              } else {
+                const reqBody = {
+                  payDbId: obj._id,
+                  paypalOrderId: obj.paymentId,
+                };
+                const order = await getPayPalOrder(obj.paymentId);
+                if (order.status === "APPROVED") {
+                  const capturedOrder = await capturePayPalOrder(
+                    obj.paymentId,
+                    obj._id,
+                  );
+                  await completePayPalMysoreTTCPayment(
+                    capturedOrder,
+                    reqBody,
+                    null,
+                  );
+                  await paymentRepo.mysoreTTCUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                } else if (order.status === "COMPLETED") {
+                  await completePayPalMysoreTTCPayment(order, reqBody, null);
+                  await paymentRepo.mysoreTTCUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                } else {
+                  await paymentRepo.mysoreTTCUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                  await helper.completeMysoreTTCEmail(obj);
+                }
+              }
+            } catch (err) {
+              console.error(
+                "Error in updateMysoreStatusForcefully PayPal:",
+                err,
+              );
+            }
+          } else {
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (payments.items && payments.items.length > 0) {
+              const payment =
+                payments.items.find((p) => p.status === "captured") ||
+                payments.items[0];
+              if (payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  await paymentRepo.mysoreTTCUpdateById(obj._id, {
+                    paymentStatus: "paid",
+                    isPaymentCheck: true,
+                  });
+                  helper.sendMysoreTTCCourseEmail(obj);
+                  if (paymentTrackingService.trackMysoreTTCPurchase) {
+                    paymentTrackingService.trackMysoreTTCPurchase(
+                      {
+                        paymentId: obj.paymentId,
+                        clientIp: "",
+                        userAgent: "",
+                        fbc: "",
+                        fbp: "",
+                      },
+                      {
+                        email: obj.email,
+                        phoneNumber: obj.phoneNumber,
+                        name: obj.name,
+                        price: obj.price,
+                        currency: obj.currency,
+                      },
+                    );
+                  }
+                }
+              }
+            } else {
+              await paymentRepo.mysoreTTCUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completeMysoreTTCEmail(obj);
+            }
+          }
+        } catch (err) {
+          console.error(
+            `[cron] updateMysoreStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
         }
       }
       resolve(1);
@@ -3438,74 +3953,86 @@ function getPaypalPaymentResultBali(reqBody, req = null) {
   });
 }
 
-function updateBaliStatusForcefully() {
+function updateBaliStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 50 * 60 * 1000);
-      const paymentData = await paymentRepo.updateBaliStatusForcefully(
-        tenMinutesAhead.toISOString(),
-        fiveMinutesAhead.toISOString(),
-      );
-      for (const obj of paymentData) {
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updateBaliStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
           );
-          if (session.payment_status == "paid") {
-            await paymentRepo.baliUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            helper.sendBaliCourseEmail(obj);
-          } else {
-            await paymentRepo.baliUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeBaliEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          try {
-            if (!obj.paymentId) {
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
+            );
+            if (session.payment_status == "paid") {
+              await paymentRepo.baliUpdateById(obj._id, {
+                paymentStatus: "paid",
+                isPaymentCheck: true,
+              });
+              helper.sendBaliCourseEmail(obj);
+            } else {
               await paymentRepo.baliUpdateById(obj._id, {
                 isPaymentCheck: true,
               });
               await helper.completeBaliEmail(obj);
-            } else {
-              const reqBody = {
-                payDbId: obj._id,
-                paypalOrderId: obj.paymentId,
-              };
-              const order = await getPayPalOrder(obj.paymentId);
-              if (order.status === "APPROVED") {
-                const capturedOrder = await capturePayPalOrder(
-                  obj.paymentId,
-                  obj._id,
-                );
-                await completePayPalBaliPayment(
-                  capturedOrder,
-                  reqBody,
-                  null,
-                );
-                await paymentRepo.baliUpdateById(obj._id, {
-                  isPaymentCheck: true,
-                });
-              } else if (order.status === "COMPLETED") {
-                await completePayPalBaliPayment(order, reqBody, null);
-                await paymentRepo.baliUpdateById(obj._id, {
-                  isPaymentCheck: true,
-                });
-              } else {
+            }
+          } else if (obj.paymentType == "paypal") {
+            try {
+              if (!obj.paymentId) {
                 await paymentRepo.baliUpdateById(obj._id, {
                   isPaymentCheck: true,
                 });
                 await helper.completeBaliEmail(obj);
+              } else {
+                const reqBody = {
+                  payDbId: obj._id,
+                  paypalOrderId: obj.paymentId,
+                };
+                const order = await getPayPalOrder(obj.paymentId);
+                if (order.status === "APPROVED") {
+                  const capturedOrder = await capturePayPalOrder(
+                    obj.paymentId,
+                    obj._id,
+                  );
+                  await completePayPalBaliPayment(
+                    capturedOrder,
+                    reqBody,
+                    null,
+                  );
+                  await paymentRepo.baliUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                } else if (order.status === "COMPLETED") {
+                  await completePayPalBaliPayment(order, reqBody, null);
+                  await paymentRepo.baliUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                } else {
+                  await paymentRepo.baliUpdateById(obj._id, {
+                    isPaymentCheck: true,
+                  });
+                  await helper.completeBaliEmail(obj);
+                }
               }
+            } catch (err) {
+              console.error("Error in updateBaliStatusForcefully PayPal:", err);
             }
-          } catch (err) {
-            console.error("Error in updateBaliStatusForcefully PayPal:", err);
           }
+        } catch (err) {
+          console.error(
+            `[cron] updateBaliStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
         }
       }
       resolve(1);
@@ -4519,78 +5046,90 @@ function getPaypalPaymentResultMysoreTTC(reqBody, req = null) {
     }
   });
 }
-function updateRetreatStatusForcefully() {
+function updateRetreatStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 10 * 60 * 1000);
-      const paymentData = await paymentRepo.updateRetreatStatusForcefully(
-        tenMinutesAhead.toISOString(),
-        fiveMinutesAhead.toISOString(),
-      );
-      for (const obj of paymentData) {
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updateRetreatStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
           );
-          if (session.payment_status == "paid") {
-            await paymentRepo.retreatUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            helper.sendRetreatPaymentEmail(obj);
-          } else {
-            await paymentRepo.retreatUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completeRetreatPaymentEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          await processPayPalCronPayment(obj, {
-            logLabel: "updateRetreatStatusForcefully",
-            getById: (id) => paymentRepo.getRetreatPaymentDetailsById(id),
-            markChecked: (id) =>
-              paymentRepo.retreatUpdateById(id, { isPaymentCheck: true }),
-            captureOrder: (orderId, payDbId) =>
-              capturePayPalOrder(orderId, payDbId),
-            completePayment: (order, record) =>
-              completePayPalRetreatPayment(
-                order,
-                {
-                  payDbId: record._id,
-                  paypalOrderId: record.paymentId,
-                },
-                null,
-              ),
-            sendReminder: (record) => helper.completeRetreatPaymentEmail(record),
-          });
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items.find((p) => p.status == "captured");
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                await paymentRepo.retreatUpdateById(obj._id, {
-                  paymentStatus: "paid",
-                  isPaymentCheck: true,
-                });
-                await helper.sendRetreatPaymentEmail(obj);
-              }
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
+            );
+            if (session.payment_status == "paid") {
+              await paymentRepo.retreatUpdateById(obj._id, {
+                paymentStatus: "paid",
+                isPaymentCheck: true,
+              });
+              helper.sendRetreatPaymentEmail(obj);
+            } else {
+              await paymentRepo.retreatUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completeRetreatPaymentEmail(obj);
             }
-          } else {
-            await paymentRepo.retreatUpdateById(obj._id, {
-              isPaymentCheck: true,
+          } else if (obj.paymentType == "paypal") {
+            await processPayPalCronPayment(obj, {
+              logLabel: "updateRetreatStatusForcefully",
+              getById: (id) => paymentRepo.getRetreatPaymentDetailsById(id),
+              markChecked: (id) =>
+                paymentRepo.retreatUpdateById(id, { isPaymentCheck: true }),
+              captureOrder: (orderId, payDbId) =>
+                capturePayPalOrder(orderId, payDbId),
+              completePayment: (order, record) =>
+                completePayPalRetreatPayment(
+                  order,
+                  {
+                    payDbId: record._id,
+                    paypalOrderId: record.paymentId,
+                  },
+                  null,
+                ),
+              sendReminder: (record) => helper.completeRetreatPaymentEmail(record),
             });
-            await helper.completeRetreatPaymentEmail(obj);
+          } else {
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (payments.items && payments.items.length > 0) {
+              const payment = payments.items.find((p) => p.status == "captured");
+              if (payment && payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  await paymentRepo.retreatUpdateById(obj._id, {
+                    paymentStatus: "paid",
+                    isPaymentCheck: true,
+                  });
+                  await helper.sendRetreatPaymentEmail(obj);
+                }
+              }
+            } else {
+              await paymentRepo.retreatUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completeRetreatPaymentEmail(obj);
+            }
           }
+        } catch (err) {
+          console.error(
+            `[cron] updateRetreatStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
         }
       }
       resolve(1);
@@ -5144,81 +5683,93 @@ function getPaypalPaymentResultPranaArambha(reqBody, req = null) {
   });
 }
 
-function updatePgStatusForcefully() {
+function updatePgStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 10 * 60 * 1000);
-      const paymentData = await paymentRepo.updatePgStatusForcefully(
-        tenMinutesAhead.toISOString(),
-        fiveMinutesAhead.toISOString(),
-      );
-      for (const obj of paymentData) {
-        if (obj.paymentType == "stripe") {
-          const session = await stripe.checkout.sessions.retrieve(
-            obj.paymentId,
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updatePgStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
           );
-          if (session.payment_status == "paid") {
-            await paymentRepo.pgUpdateById(obj._id, {
-              paymentStatus: "paid",
-              isPaymentCheck: true,
-            });
-            helper.sendPgPaymentEmail(obj);
-          } else {
-            await paymentRepo.pgUpdateById(obj._id, {
-              isPaymentCheck: true,
-            });
-            await helper.completePgPaymentEmail(obj);
-          }
-        } else if (obj.paymentType == "paypal") {
-          await processPayPalCronPayment(obj, {
-            logLabel: "updatePgStatusForcefully",
-            getById: (id) => paymentRepo.getPgPaymentDetailsById(id),
-            markChecked: (id) =>
-              paymentRepo.pgUpdateById(id, { isPaymentCheck: true }),
-            captureOrder: (orderId, payDbId) =>
-              captureOrderByRequestId(
-                orderId,
-                `pg-capture-${payDbId}-${orderId}`,
-              ),
-            completePayment: (order, record) =>
-              completePayPalPgPayment(
-                order,
-                {
-                  payDbId: record._id,
-                  paypalOrderId: record.paymentId,
-                },
-                null,
-              ),
-            sendReminder: (record) => helper.completePgPaymentEmail(record),
-          });
-        } else {
-          const payments = await razorpay.orders.fetchPayments(obj.paymentId);
-          if (payments.items && payments.items.length > 0) {
-            const payment = payments.items.find((p) => p.status == "captured");
-            if (payment.status === "captured") {
-              const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(obj.paymentId + "|" + payment.id)
-                .digest("hex");
-              if (
-                generatedSignature === payment.signature ||
-                !payment.signature
-              ) {
-                await paymentRepo.pgUpdateById(obj._id, {
-                  paymentStatus: "paid",
-                  isPaymentCheck: true,
-                });
-                await helper.sendPgPaymentEmail(obj);
-              }
+      for (const obj of paymentData) {
+        // One failing record must not stop the rest of this run.
+        try {
+          if (obj.paymentType == "stripe") {
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
+            );
+            if (session.payment_status == "paid") {
+              await paymentRepo.pgUpdateById(obj._id, {
+                paymentStatus: "paid",
+                isPaymentCheck: true,
+              });
+              helper.sendPgPaymentEmail(obj);
+            } else {
+              await paymentRepo.pgUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completePgPaymentEmail(obj);
             }
-          } else {
-            await paymentRepo.pgUpdateById(obj._id, {
-              isPaymentCheck: true,
+          } else if (obj.paymentType == "paypal") {
+            await processPayPalCronPayment(obj, {
+              logLabel: "updatePgStatusForcefully",
+              getById: (id) => paymentRepo.getPgPaymentDetailsById(id),
+              markChecked: (id) =>
+                paymentRepo.pgUpdateById(id, { isPaymentCheck: true }),
+              captureOrder: (orderId, payDbId) =>
+                captureOrderByRequestId(
+                  orderId,
+                  `pg-capture-${payDbId}-${orderId}`,
+                ),
+              completePayment: (order, record) =>
+                completePayPalPgPayment(
+                  order,
+                  {
+                    payDbId: record._id,
+                    paypalOrderId: record.paymentId,
+                  },
+                  null,
+                ),
+              sendReminder: (record) => helper.completePgPaymentEmail(record),
             });
-            await helper.completePgPaymentEmail(obj);
+          } else {
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            if (payments.items && payments.items.length > 0) {
+              const payment = payments.items.find((p) => p.status == "captured");
+              if (payment && payment.status === "captured") {
+                const generatedSignature = crypto
+                  .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                  .update(obj.paymentId + "|" + payment.id)
+                  .digest("hex");
+                if (
+                  generatedSignature === payment.signature ||
+                  !payment.signature
+                ) {
+                  await paymentRepo.pgUpdateById(obj._id, {
+                    paymentStatus: "paid",
+                    isPaymentCheck: true,
+                  });
+                  await helper.sendPgPaymentEmail(obj);
+                }
+              }
+            } else {
+              await paymentRepo.pgUpdateById(obj._id, {
+                isPaymentCheck: true,
+              });
+              await helper.completePgPaymentEmail(obj);
+            }
           }
+        } catch (err) {
+          console.error(
+            `[cron] updatePgStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
         }
       }
       resolve(1);
@@ -5654,45 +6205,116 @@ function getPaypalPaymentResultPranayamaCertification(reqBody, req = null) {
   });
 }
 
-function updatePranayamaCertificationStatusForcefully() {
+// Pranayama Certification had no cron check for Stripe/Razorpay, so a student
+// whose browser never returned to /confirmation stayed "pending" forever.
+// These do exactly what the checkout-page result functions do on success
+// (getStripePaymentResultPranayamaCertification /
+// getRazorPaymentResultPranayamaCertification): mark paid with the gateway
+// payment id, create the student and send the certification email.
+async function completePranayamaCertificationCronPayment(obj, gatewayPaymentId) {
+  const password = helper.genratePass(6);
+  const user = await paymentRepo.updatePranayamaCertificationData(
+    obj._id,
+    gatewayPaymentId,
+    true,
+  );
+  await paymentRepo.updatePranayamaCertificationPayment(
+    { isPaymentCheck: true },
+    obj._id,
+  );
+  await savePranaArambhOnPranayamaCertification(user, { password });
+  await helper.sendPranayamaCertificationEmail(user, password);
+}
+
+// Not paid (yet): only mark it checked, like the Pranayama PayPal cron does.
+// No "failed" status and no reminder email - neither existed for this course.
+function markPranayamaCertificationChecked(id) {
+  return paymentRepo.updatePranayamaCertificationPayment(
+    { isPaymentCheck: true },
+    id,
+  );
+}
+
+function updatePranayamaCertificationStatusForcefully(recordsToRecheck = null) {
   return new Promise(async (resolve, reject) => {
     try {
       const now = new Date();
       const fiveMinutesAhead = new Date(now.getTime() - 1 * 60 * 1000);
       const tenMinutesAhead = new Date(now.getTime() - 10 * 60 * 1000);
-      const paymentData =
-        await paymentRepo.updatePranayamaCertificationStatusForcefully(
-          tenMinutesAhead.toISOString(),
-          fiveMinutesAhead.toISOString(),
-        );
+      // recordsToRecheck: records handed in by the payment reconcile cron;
+      // otherwise the usual time-window query.
+      const paymentData = Array.isArray(recordsToRecheck)
+        ? recordsToRecheck
+        : await paymentRepo.updatePranayamaCertificationStatusForcefully(
+            tenMinutesAhead.toISOString(),
+            fiveMinutesAhead.toISOString(),
+          );
       for (const obj of paymentData) {
-        if (obj.paymentType == "paypal") {
-          const password = helper.genratePass(6);
-          await processPayPalCronPayment(obj, {
-            logLabel: "updatePranayamaCertificationStatusForcefully",
-            getById: (id) =>
-              paymentRepo.getPranayamaCertificationPaymentDetailsById(id),
-            markChecked: (id) =>
-              paymentRepo.updatePranayamaCertificationPayment(
-                { isPaymentCheck: true },
-                id,
-              ),
-            captureOrder: (orderId, payDbId) =>
-              captureOrderByRequestId(
-                orderId,
-                `pranayama-cert-capture-${payDbId}-${orderId}`,
-              ),
-            completePayment: (order, record) =>
-              completePayPalPranayamaCertificationPayment(
-                order,
-                {
-                  payDbId: record._id,
-                  paypalOrderId: record.paymentId,
-                  password,
-                },
-                null,
-              ),
-          });
+        // One failing record must not stop the rest of this run.
+        try {
+          if (obj.paymentType == "paypal") {
+            const password = helper.genratePass(6);
+            await processPayPalCronPayment(obj, {
+              logLabel: "updatePranayamaCertificationStatusForcefully",
+              getById: (id) =>
+                paymentRepo.getPranayamaCertificationPaymentDetailsById(id),
+              markChecked: (id) =>
+                paymentRepo.updatePranayamaCertificationPayment(
+                  { isPaymentCheck: true },
+                  id,
+                ),
+              captureOrder: (orderId, payDbId) =>
+                captureOrderByRequestId(
+                  orderId,
+                  `pranayama-cert-capture-${payDbId}-${orderId}`,
+                ),
+              completePayment: (order, record) =>
+                completePayPalPranayamaCertificationPayment(
+                  order,
+                  {
+                    payDbId: record._id,
+                    paypalOrderId: record.paymentId,
+                    password,
+                  },
+                  null,
+                ),
+            });
+          } else if (obj.paymentType == "stripe") {
+            if (!obj.paymentId) {
+              await markPranayamaCertificationChecked(obj._id);
+              continue;
+            }
+            const session = await stripe.checkout.sessions.retrieve(
+              obj.paymentId,
+            );
+            if (session.payment_status == "paid") {
+              await completePranayamaCertificationCronPayment(
+                obj,
+                session.payment_intent,
+              );
+            } else {
+              await markPranayamaCertificationChecked(obj._id);
+            }
+          } else if (obj.paymentType == "razorpay") {
+            if (!obj.paymentId) {
+              await markPranayamaCertificationChecked(obj._id);
+              continue;
+            }
+            const payments = await razorpay.orders.fetchPayments(obj.paymentId);
+            const payment = (payments.items || []).find(
+              (p) => p.status === "captured",
+            );
+            if (payment) {
+              await completePranayamaCertificationCronPayment(obj, payment.id);
+            } else {
+              await markPranayamaCertificationChecked(obj._id);
+            }
+          }
+        } catch (err) {
+          console.error(
+            `[cron] updatePranayamaCertificationStatusForcefully failed for record ${obj?._id}:`,
+            err?.message || err,
+          );
         }
       }
       resolve(1);
@@ -6092,6 +6714,8 @@ module.exports = {
   callPayPal,
   getPayPalApproveUrl,
   updateabc,
+  reconcilePendingPayPalPayments,
+  reconcilePendingStripeRazorpayPayments,
   checkoutRazorpayForPranicPurification,
   checkoutRazorpayForPranicPurificationII,
   getRazorPaymentResultPranicPurification,
