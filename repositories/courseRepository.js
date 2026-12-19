@@ -165,31 +165,11 @@ function getFilteredFreeWebinarCustomers(emailSubject, limit = 0) {
         .select("_id name email month")
         .lean();
 
-      const isDecember2026 = (month) =>
-        /^december,?\s*2026$/i.test(String(month || "").trim());
-
-      const dec2026Emails = new Set();
-      for (const customer of customers) {
-        if (isDecember2026(customer.month)) {
-          const normalized = (customer.email || "").trim().toLowerCase();
-          if (normalized) {
-            dec2026Emails.add(normalized);
-          }
-        }
-      }
-
       const seen = new Set();
       const eligibleCustomers = [];
       for (const customer of customers) {
-        if (isDecember2026(customer.month)) {
-          continue;
-        }
         const normalized = (customer.email || "").trim().toLowerCase();
-        if (
-          !normalized ||
-          dec2026Emails.has(normalized) ||
-          seen.has(normalized)
-        ) {
+        if (!normalized || seen.has(normalized)) {
           continue;
         }
         seen.add(normalized);
