@@ -2905,7 +2905,7 @@ module.exports = {
     try {
       const emailSubject =
         req.body?.emailSubject?.trim() ||
-        "You breathe every day. But does every breath become Prana?";
+        "Tomorrow: Breath of Yogis — The Hidden Science of Prana";
       const limit = parseInt(req.body?.limit) || 0;
 
       const courseRepo = require("../repositories/courseRepository");
