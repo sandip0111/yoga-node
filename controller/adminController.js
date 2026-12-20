@@ -2905,7 +2905,7 @@ module.exports = {
     try {
       const emailSubject =
         req.body?.emailSubject?.trim() ||
-        "Tomorrow: Breath of Yogis — The Hidden Science of Prana";
+        "One hour to go: Breath of Yogis";
       const limit = parseInt(req.body?.limit) || 0;
 
       const courseRepo = require("../repositories/courseRepository");
