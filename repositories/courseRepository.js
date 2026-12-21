@@ -157,15 +157,29 @@ function getAllLiveClassTeacher() {
   });
 }
 
-function getFilteredFreeWebinarCustomers(emailSubject, limit = 500) {
+function getFilteredFreeWebinarCustomers(emailSubject, limit = 0) {
   return new Promise(async (resolve, reject) => {
     try {
       const customers = await freeWebinarModel
         .find({ isDeleted: false })
-        .select("_id name email")
-        .limit(limit);
+        .select("_id name email month")
+        .lean();
 
-      return resolve(customers);
+      const seen = new Set();
+      const eligibleCustomers = [];
+      for (const customer of customers) {
+        const normalized = (customer.email || "").trim().toLowerCase();
+        if (!normalized || seen.has(normalized)) {
+          continue;
+        }
+        seen.add(normalized);
+        eligibleCustomers.push(customer);
+        if (limit > 0 && eligibleCustomers.length >= limit) {
+          break;
+        }
+      }
+
+      return resolve(eligibleCustomers);
     } catch (error) {
       reject(error);
     }

@@ -2854,9 +2854,9 @@ module.exports = {
   sendMailToSubscribersForcefully: async function (req, res) {
     try {
       const emailSubject =
-        req.body.emailSubject?.trim() ||
-        "Make Sadhana Part of Your Everyday Life – Join Us Online!";
-      const limit = parseInt(req.body.limit) || 0;
+        req.body?.emailSubject?.trim() ||
+        "Breath of Yogis: the hidden science of Prana (free, 20th December)";
+      const limit = parseInt(req.body?.limit) || 0;
 
       const subscriberRepo = require("../repositories/subscriberRepository");
       const subscribers = await subscriberRepo.getFilteredSubscribers(
@@ -2904,9 +2904,9 @@ module.exports = {
   sendMailToFreeWebinarForcefully: async function (req, res) {
     try {
       const emailSubject =
-        req.body.emailSubject?.trim() ||
-        "Replay! “Into the roots of yoga”";
-      const limit = parseInt(req.body.limit) || 500;
+        req.body?.emailSubject?.trim() ||
+        "One hour to go: Breath of Yogis";
+      const limit = parseInt(req.body?.limit) || 0;
 
       const courseRepo = require("../repositories/courseRepository");
       const customers = await courseRepo.getFilteredFreeWebinarCustomers(
