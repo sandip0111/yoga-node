@@ -41,7 +41,7 @@ const liveCoursesCustomerSchema = new mongoose.Schema({
   },
   month: {
     type: String,
-    default: () => "December, 2026",
+    default: () => "January, 2027",
   },
   paymentType: {
     type: String,
