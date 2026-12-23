@@ -683,7 +683,10 @@ router.post(
   "/removeSwaraSadhanaData",
   studentController.removeSwaraSadhanaData,
 );
-router.post("/removeFreeWebinarData", studentController.removeFreeWebinarData);
+router
+  .route("/removeFreeWebinarData")
+  .get(studentController.removeFreeWebinarData)
+  .post(studentController.removeFreeWebinarData);
 router.post(
   "/removePranicPurificationData",
   studentController.removePranicPurificationData,
