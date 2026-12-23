@@ -12,7 +12,7 @@ const EMAIL_CONFIG = {
   DELAY_BETWEEN_BATCHES: 1000, // 1 second delay between batches
   MAX_RETRIES: 2,
   RETRY_DELAY: 3000, // 3 seconds
-  DEFAULT_SUBJECT: "Breath of Yogis: the hidden science of Prana (free, 20th December)",
+  DEFAULT_SUBJECT: "What would one year of Pranayama change in you?",
   DEFAULT_LIMIT: 0,
   DEFAULT_TEMPLATE: constants.EMAIL_TEMPLATE.SUBSCRIBER_EMAIL_FORCEFULLY,
 };
