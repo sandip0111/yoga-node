@@ -131,7 +131,6 @@ module.exports = {
     res.status(200).json({ user });
   },
   getCourseById: async function (req, res) {
-    console.log(req.params);
     try {
       const { id: cId } = req.params;
 
@@ -251,7 +250,6 @@ module.exports = {
         courseDate: courseDate,
       };
       transporter.sendMail(mailOptions, async (err, result) => {
-        // console.log(err);
         if (err) {
           res.status(400).json("Opps error occured");
         } else {
@@ -260,7 +258,6 @@ module.exports = {
         }
       });
     } catch (error) {
-      // console.log(error);
       res.status(400).json(error.message);
     }
   },

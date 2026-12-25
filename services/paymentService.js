@@ -299,7 +299,7 @@ function getRazorPaymentResultPranicPurification({
           email: user.email,
           studentId: user._id,
         };
-        await paymentRepo.createCouponCodeData(couponcodeData);
+        // await paymentRepo.createCouponCodeData(couponcodeData);
         createPranicPurificationStudent(user, password);
         helper.completePranicPurificationAutomationEmail(user, password);
         const clientData = req ? extractClientData(req) : {};
@@ -392,7 +392,7 @@ function getRazorPaymentResultPranicPurificationII({
           email: user.email,
           studentId: user._id,
         };
-        await paymentRepo.createCouponCodeData(couponcodeData);
+        // await paymentRepo.createCouponCodeData(couponcodeData);
         await createPranicPurificationIIStudent(user, password);
         await helper.completePranicPurificationIIAutomationEmail(
           user,
@@ -714,7 +714,7 @@ function getPaymentResultPranicPurification(reqBody, req = null) {
           email: user.email,
           studentId: user._id,
         };
-        await paymentRepo.createCouponCodeData(couponcodeData);
+        // await paymentRepo.createCouponCodeData(couponcodeData);
         createPranicPurificationStudent(user, reqBody.password);
         helper.completePranicPurificationAutomationEmail(
           user,
@@ -772,7 +772,7 @@ function getPaymentResultPranicPurificationII(reqBody, req = null) {
           email: user.email,
           studentId: user._id,
         };
-        await paymentRepo.createCouponCodeData(couponcodeData);
+        // await paymentRepo.createCouponCodeData(couponcodeData);
         createPranicPurificationIIStudent(user, reqBody.password);
         helper.completePranicPurificationIIAutomationEmail(
           user,
@@ -6411,7 +6411,7 @@ async function completePayPalPranicPurificationPayment(order, reqBody, req) {
     email: user.email,
     studentId: user._id,
   };
-  await paymentRepo.createCouponCodeData(couponcodeData);
+  // await paymentRepo.createCouponCodeData(couponcodeData);
   const password = reqBody.password || helper.genratePass(6);
   createPranicPurificationStudent(user, password);
   helper.completePranicPurificationAutomationEmail(user, password);
@@ -6602,7 +6602,7 @@ async function completePayPalPranicPurificationIIPayment(order, reqBody, req) {
     email: user.email,
     studentId: user._id,
   };
-  await paymentRepo.createCouponCodeData(couponcodeData);
+  // await paymentRepo.createCouponCodeData(couponcodeData);
   const password = reqBody.password || helper.genratePass(6);
   await createPranicPurificationIIStudent(user, password);
   await helper.completePranicPurificationIIAutomationEmail(
