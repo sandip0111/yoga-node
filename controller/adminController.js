@@ -2855,7 +2855,7 @@ module.exports = {
     try {
       const emailSubject =
         req.body?.emailSubject?.trim() ||
-        "Breath of Yogis: the hidden science of Prana (free, 20th December)";
+        "What would one year of Pranayama change in you?";
       const limit = parseInt(req.body?.limit) || 0;
 
       const subscriberRepo = require("../repositories/subscriberRepository");
@@ -2905,7 +2905,7 @@ module.exports = {
     try {
       const emailSubject =
         req.body?.emailSubject?.trim() ||
-        "One hour to go: Breath of Yogis";
+        "Why do most practices fade after a week?";
       const limit = parseInt(req.body?.limit) || 0;
 
       const courseRepo = require("../repositories/courseRepository");

@@ -1252,7 +1252,8 @@ function sendBulkEmailToFreeWebinarUsersForcefully(
         replacementsFn: (customer) => {
           const name = customer && customer.name ? customer.name.trim() : "";
           return {
-            name: name
+            name: name,
+            WEBINAR_USER_ID: customer && customer._id ? String(customer._id) : "",
           };
         },
       });
