@@ -2905,7 +2905,7 @@ module.exports = {
     try {
       const emailSubject =
         req.body?.emailSubject?.trim() ||
-        "Why do most practices fade after a week?";
+        "Prana Arambha: your questions, answered";
       const limit = parseInt(req.body?.limit) || 0;
 
       const courseRepo = require("../repositories/courseRepository");
